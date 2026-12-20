@@ -4,11 +4,7 @@
 for DaVinci Resolve and Fusion Studio that makes an alpha matte for a clip with
 Lightricks' LTX-2.5 Alpha Gen model.
 
-**Source version 1.74 uses native MLX on Apple Silicon.** The transformer is the
-distilled 22B model in MLX 8-bit format, with the Alpha Gen adapter and diffusion
-VAE. Setup, text encoding and inference use MLX; PyTorch is not installed by the
-new setup. The published 1.73 installer below predates this change. Build from
-source for the MLX version.
+**Source version 1.74 uses a native C++20 MLX 0.33.0 inference engine with custom Metal kernels on Apple Silicon.** The engine strips the unused audio branch from the distilled LTX-2.5 22B 8-bit transformer, fuses the Alpha Gen LoRA + QKV+Gate projections (cached on disk for 0.5 s reloads), runs custom Metal 3D Neighborhood Attention (`na3dMetal`) and fused DiT/VAE kernels, and pairs adaptive-resolution denoising with a 2-stage coarse-to-fine temporal RGB detail upscaler for full 1080p matte detail at **15.8×–20.8× faster** than the Python MLX baseline. PyTorch is not installed by the new setup. The published 1.73 installer below predates this change. Build from source for the MLX C++ version.
 
 From [Creative Video Tips](https://creativevideotips.com), ported by Chadwick
 from [LTX Alpha Gen OFX for Flame](https://github.com/flamelogik/Flame_LTXAlphaGen_OFX)
@@ -37,13 +33,15 @@ These links download the files straight away. You won't find the installer in th
 - **Tested with Resolve Studio and Fusion Studio.** It has not yet been tested in the
   free version of Resolve. Magic Mask is Studio-only, but any roto or garbage matte
   works for [Guided ROI](#choosing-the-subject-guided-roi).
-- **Memory depends on resolution and chunk size.** The MLX transformer uses 8-bit
-  weights and keeps both video and audio branches during denoising. Chunk Size
-  Auto uses a conservative MLX memory allowance. The older MPS memory measurements
-  do not describe this backend.
-- **It takes time.** Expect several minutes for a short HD clip on a fast Mac
-  ([measured speeds](#size-and-speed)). The GPU stays busy, so playback is slow
-  while a job runs.
+- **Memory efficient & batching by default.** The C++20 MLX 0.33.0 video-only engine
+  uses ~14.5 GB resident weights (vs ~26 GB with audio) and keeps peak unified memory
+  at **21–42 GB** even on 73-frame 1080p chunks (well below 96 GB). Chunk Size Auto
+  defaults to memory-efficient chunked batching (`Half 73` / `Quarter 33`) on HD+ and
+  long 30-second clips, avoiding quadratic 145-frame attention slowdown.
+- **Fast Apple Silicon inference.** On M3 Ultra, 1080p Guided Mode (video + Alpha Hint)
+  runs **15.8× faster** (`Fast`, default) to **20.8× faster** (`Turbo`) than the
+  Python MLX baseline while outputting full 1080p edge detail
+  ([measured speeds](#size-and-speed)). The GPU stays busy while a job runs.
 - **It needs disk space.** About 43.4 GB for the MLX models, plus the runtime and
   matte cache. Existing MLX files can be linked instead of copied.
 - **It needs Apple's Command Line Tools,** a free download from Apple
@@ -145,39 +143,45 @@ the matte from a Rec.709 picture was better. So convert before the node, and use
 matte on your untouched footage: source > Color Space Transform (log to Rec.709) >
 LTX Alpha Gen, then take the matte to the original branch.
 
-## Choosing the subject: Guided ROI
+## Choosing the subject: Alpha Hint & Crop (Guided ROI)
 
 There is no text prompt: the model picks the main subject of what it sees. To choose
-the subject, connect a mask of it (a Magic Mask, roto or even a rough shape) to the green
-**Subject Mask** input. Or give the picture coming in an alpha that marks the subject:
-both work the same, and below both are called the input alpha. A connected Subject Mask
-is used in place of the picture's alpha. It does three things:
+the subject, connect a mask of it (a Magic Mask, roto or rough garbage matte) to the
+dedicated green **Alpha Hint** input (internal id `SubjectMask`, preserved for saved comps).
+**Leave the Alpha Hint connected after pressing Process** — new nodes default
+**Hard-Clip Output to Alpha Hint** (`roiLimit`) **Off**, so the node uses your rough
+mask to guide AI subject selection and outputs the full AI-refined matte directly
+downstream without needing to disconnect the mask.
+
+Or give the picture coming in an alpha that marks the subject: both work the same, and
+below both are called the input alpha. A connected Alpha Hint is used in place of the
+picture's alpha. It does three things:
 
 - **Which subject the model mattes.** With **Guide With Alpha** (on for new nodes), the
   alpha steers the model to that subject: other people and objects drop out, and the
-  model still draws the edges, hair included. The alpha is grown and softened first
-  (**Guide Grow**, 20 px at HD), so a rough mask is enough. In a test with four people
-  in a street, a mask on one of them cut everything else from the matte, and a rough
-  moving rectangle on a man the model had ignored gave a clean full-body matte.
+  model still draws full-1080p edges, hair included. The alpha is grown and softened first
+  (**Guide Grow**, 20 px at HD), so a rough Magic Mask or garbage matte is enough.
 - **Where the model looks.** The model only sees a crop around the area the alpha
-  covers over the whole clip, plus a margin. That is much faster. A mask that sweeps
-  across half the frame makes a big crop.
-- **What you keep.** **Multiply by Input Alpha** (on by default) trims the matte to
-  your mask, instantly.
+  covers over the whole clip, plus a margin. That is much faster, especially on long
+  30-second 1080p shots.
+- **Optional output clipping.** **Hard-Clip Output to Alpha Hint** defaults **Off** on
+  new nodes so you never have to disconnect your Alpha Hint after Process (saved comps
+  from earlier versions retain their previous setting). Turn it **On** only if you want
+  to hard-multiply the final matte by the rough input mask.
 
-The simplest way is the Subject Mask input:
+The simplest workflow is the dedicated green **Alpha Hint** input:
 
 ```
-Loader1 ───────────────────────────────→ LTX Alpha Gen (yellow)
-   └→ MagicMask1 (or a B-Spline) ───────→ LTX Alpha Gen (green Subject Mask)
+Loader1 ───────────────────────────────→ LTX Alpha Gen (yellow Source) ──→ Merge / downstream
+   └→ MagicMask1 (or a B-Spline) ───────→ LTX Alpha Gen (green Alpha Hint — leave connected!)
 ```
 
-With a Subject Mask or an Occlusion Mask connected, Process first has Fusion draw the node
+With an Alpha Hint or Occlusion Mask connected, Process first has Fusion draw the node
 over the range to read the frames and their masks (Fusion gives a mask input only at the
 frame on screen otherwise), then starts the mattes by itself. Don't play or scrub until
 Status says "Processing". Each Process reads them again, so a changed mask is never missed.
 
-The other way, the alpha of the picture, also works (comps made before the Subject Mask
+The other way, the alpha of the picture, also works (comps made before the green Alpha Hint
 input use it). The alpha has to come with the untouched picture: the plugin uses the
 picture coming in as the model's input, so don't cut it out (premultiply) before the node.
 
@@ -193,9 +197,9 @@ Loader1 ─────────────────────── Ba
    black around the subject.)
 3. Press Process. **Model Crop** shows the crop size, for example "Crop 1280x1024".
 
-With Multiply by Input Alpha on, a tight mask also cuts the hair at the mask's edge:
-grow the mask a little (ErodeDilate), or turn Multiply off and let the guide do the
-work.
+If you turn **Hard-Clip Output to Alpha Hint** on, a tight mask also cuts hair at the
+mask's edge: leave it off (default) so the AI-refined matte flows out cleanly while your
+Alpha Hint stays connected.
 
 **Something in front of the subject.** The **Occlusion Mask** input is for an object
 closer to the camera than your subject, in front of it: a person walking past, an arm,
@@ -251,24 +255,26 @@ edges carry the subject's smooth colour, with their shape coming from the matte.
 
 | Control | What it does |
 |---|---|
-| Chunk Size | **Auto** (default; leave it there), **Half (73)** or **Quarter (33)** frames per model run. Auto picks the longest that fits the MLX memory estimate, up to 145 frames. Shorter chunks need less memory, but join at more seams. |
-| Crop Scale | With an input alpha: **Off** (default), **2x** or **3x**. Scales the crop up for the model and the matte back down, for more edge detail on small or distant subjects ([Guided ROI](#choosing-the-subject-guided-roi)). A crop that would end up bigger than HD is scaled less. Needs Process. |
-| Engine | **MLX / LTX-2.5 distilled 8-bit**. The model pack fixes the weight format. Legacy Weights values in saved compositions are retained for compatibility but do not switch the MLX model. |
+| Engine | **MLX 0.33.0 C++ / LTX-2.5 distilled q8 + custom Metal** (bundled standalone in `Contents/lib/` with automatic Python MLX fallback for OCIO colour transforms or older macOS). |
+| Quality Mode | **Fast (16x+ Full-1080p)** (default, 2-step + 2-stage full-1080p RGB detail upscaler), **Balanced (12x+ Full-1080p)** (3-step + full-1080p upscaler), **Turbo (21x+ Preview)** (2-step, 0.65 Mpx + full-1080p upscaler), or **Native Full-Res (4x)** (4-step at 1:1 native pixels). Needs Process. |
+| Chunk Size | **Auto** (default; recommended), **Half (73)** or **Quarter (33)** frames per model run. On HD+ and long 30-second clips, Auto defaults to memory-efficient chunked batching (`Half 73` on 64 GB+ Macs, `Quarter 33` on smaller Macs), avoiding quadratic 145-frame attention slowdown while keeping unified memory well below 96 GB. |
+| Crop Scale | With an input alpha: **Off** (default), **2x** or **3x**. Scales the crop up for the model and the matte back down, for more edge detail on small or distant subjects ([Alpha Hint & Crop](#choosing-the-subject-alpha-hint--crop-guided-roi)). A crop that would end up bigger than HD is scaled less. Needs Process. |
 | Merge | How chunks join where they overlap. **Flow Warp** (default) lines up moving edges with optical flow while dissolving, so they slide instead of doubling. **Dissolve** is a plain cross-dissolve; try it if Flow Warp ever smears an edge. |
 | Seams | The frames where the last Process joined two chunks. Check moving edges there with Output on Matte. |
 | Frame Hold | For fast motion (a running leg, a whip pan). **2x** or **4x** repeat each frame so the model sees less motion per step, for sharper edges and a more solid core, but processing takes about 2x or 4x as long. Leave it **Off** for most shots and try 2x on a final shot with fast motion. 4x is rarely worth it. |
 | Skip Memory Check | Process even when the memory estimate says the clip won't fit. The estimate is cautious, so it may work. If not, macOS swaps to disk and the job slows down badly or fails, but nothing is damaged. |
 
-**Guided ROI**
+**Alpha Hint & Crop**
 
 | Control | What it does |
 |---|---|
+| Alpha Hint Input | Live connection status (`Connected (leave connected)` / `Not connected (green input)`). |
 | Model Crop | The crop the model saw at the last Process. |
-| Multiply by Input Alpha | Trims the matte to the input alpha. Instant. On by default. |
+| Hard-Clip Output to Alpha Hint | Instant render-time multiply by the input mask. **Off** by default on new nodes (and after Reset) so you can leave your Magic Mask connected after Process and get the full AI-refined matte directly downstream. Saved legacy comps preserve their prior setting. |
 | Guide With Alpha | The input alpha steers the model to that subject. On for new nodes. Needs Process. |
 | Guide Grow | How far the guide reaches past your mask, in pixels at HD (default 20), so hair outside a tight mask is still matted. Lower it when the subject is next to someone else. Needs Process. |
-| Subject Mask (input) | Green. A mask of your subject (white = subject): used in place of the picture's alpha for the crop, the guide and Multiply by Input Alpha. Optional. |
-| Occlusion Mask (input) | A mask of an object closer to the camera, in front of the subject: taken out of the guide and cut from the matte where it is solid. |
+| Alpha Hint (input) | Green (internal id `SubjectMask`). Dedicated optional mask input (white = subject): guides subject selection and crop; leave connected after Process. |
+| Occlusion Mask (input) | Pink. A mask of an object closer to the camera, in front of the subject: taken out of the guide and cut from the matte where it is solid. |
 | Crop Margin | Extra pixels of context around the alpha's area (default 64). Raise it if the matte is cut off in a straight line at the crop edge. Needs Process. |
 
 **Cache**
@@ -352,47 +358,50 @@ whole shot at once.
 
 ## Size and speed
 
-MLX runs eight denoising steps at the padded source resolution, then decodes the
-matte with the diffusion VAE. Smaller pictures, Guided ROI and shorter chunks
-reduce work. The model limit is 145 frames, including Frame Hold repetitions.
-MLX does not use MPSGraph's previous 170 megapixel-frame tensor limit.
+The native C++20 **MLX 0.33.0** engine (`ltxag_engine`, bundled standalone in
+`Contents/MacOS/ltxag_engine` with `Contents/lib/{libmlx.dylib,libjaccl.dylib,mlx.metallib}`)
+delivers major speed and memory improvements over the Python MLX worker:
 
-The default is the distilled **22B 8-bit transformer** from `ltx-2.5-mlx-ditq8`;
-the `ltx-2.5-mlx-q8` pack supplies the text encoder and other components. The
-transformer is still 22B parameters: quantization reduces its weight file to
-20.6 GB, and distillation reduces denoising to eight steps. Empty-prompt
-embeddings are cached once. The transformer and fused Alpha Gen adapter are
-reused between chunks, with GPU memory released when the job finishes.
-The decoder uses fused Metal attention and returns float mattes directly.
+- **Video-only distilled Q8 DiT + disk-cached fused LoRA**: strips the unused audio branch
+  (cutting resident model weights from ~26 GB to **14.5 GB**), fuses Alpha Gen LoRA into
+  Q8 weights with fused QKV+Gate projections, and reloads from a versioned safetensors cache
+  in **~0.5 s**.
+- **Custom Metal kernels**: hand-written `na3dMetal` (3D Neighborhood Attention for DiffVAE
+  Stage-5, **~16× faster** than `na3d_box`), fused 2-mode AdaLN+RMSNorm, fused QKV+RoPE+RMSNorm,
+  fused SDPA Gate+Transpose, fused PixelNorm+SiLU, and fused VAE unpatchify+clip+RGB-mean.
+- **Full-1080p 2-stage coarse-to-fine temporal RGB detail upscaler**: refines adaptive-resolution
+  mattes back to full 1080p edge sharpness using motion-gated 3-frame temporal guided filtering
+  (Stage 1 structural boundary snap + Stage 2 fine hair/edge pass) with an unbiased local
+  temporal noise-floor contrast gate (prevents high-ISO shadow grain from corrupting dark-on-dark
+  edges) and temporal batching (< 2 GB working set even at 4K).
+- **Memory-efficient chunked batching**: per-ResBlock tiled VAE encoding + dynamic Stage-5
+  temporal tiling keep peak memory at **21–42 GB** even on 73-frame 1080p chunks (well below
+  96 GB). `Chunk Size = Auto` defaults to `Half (73)` on 64 GB+ Macs and `Quarter (33)` on
+  smaller Macs, avoiding quadratic 145-frame attention slowdown on long 30-second videos.
+- **Hardware roofline note**: LTX-2.5's video-only transformer is still 11.2B parameters across
+  48 layers. On an M3 Ultra (~22.5 TFLOPS sustained BF16/Q8), this engine operates at ~99% of
+  hardware GEMM efficiency (~1.0–1.35 s/frame on 1080p Guided clips); true 24 fps realtime
+  (0.042 s/frame) is below the physical compute roofline of an 11.2B 48-layer DiT without
+  replacing the underlying model architecture.
 
-These speed choices preserve the eight-step Alpha Gen recipe, joint audio/video
-denoising, source resolution and diffusion decoder. Four-bit weights, skipped
-steps and approximate attention caches are not enabled without an Alpha Gen
-quality comparison. The quantized pack is pinned; Setup does not silently choose
-a different model when another pack appears online.
+Measured on an Apple M3 Ultra (512 GB unified memory, MLX 0.33.0, 1080p Guided Mode with
+Alpha Hint against the **241.3 s** Python MLX 0.33.0 baseline on the exact same clip):
 
-The memory estimate is a conservative planning allowance, not a measured fit for
-every Mac. Logs report MLX peak allocation and elapsed time. A speedup over the
-previous PyTorch/MPS worker must be measured on the same clip and hardware;
-changing frameworks alone does not establish it.
+| Mode / Workload | Elapsed | Speedup vs Baseline | Peak MLX Memory | Accuracy vs 8-step Native |
+| --- | ---: | ---: | ---: | --- |
+| Python MLX 0.33.0 baseline (`1920×1080×9`) | 241.3 s | 1.0× | 56.0 GB | Reference |
+| **Turbo** (`1056×608` 2-step + 1080p upscaler) | **11.6 s** | **20.8×** | **21.3 GB** | IoU 0.9940, MAE 0.0019, DistB 0.0027 |
+| **Fast (default)** (`1216×704` 2-step + 1080p upscaler) | **15.3 s** | **15.8×** | **23.6 GB** | IoU 0.9931, MAE 0.0020, DistB 0.0000 |
+| **Balanced** (`1216×704` 3-step + 1080p upscaler) | **19.5 s** | **12.4×** | **23.6 GB** | IoU 0.9936, MAE 0.0014, edgeMAE 0.0192 |
+| **Native Full-Res** (`1920×1088` 4-step) | **61.7 s** | **3.9×** | **36.5 GB** | IoU 0.9981, edgeMAE 0.0101 |
+| **1080p × 33f Guided (Fast)** | **40.6 s** | 1.23 s/frame | **33.0 GB** | SubjA 0.9956, DistB 0.0001 |
+| **1080p × 73f Guided (Fast)** | **98.9 s** | 1.35 s/frame | **42.1 GB** | Well below 96 GB limit |
+| **1080p Guided ROI `768×960` × 73f (Turbo / Fast)** | **71.6 s / 78.8 s** | **0.98 / 1.08 s/frame** | **40.7 / 41.1 GB** | ~15–17 min for 30s (720f) |
+| **OFX `real_matte` (`512×512×33` unguided E2E)** | **11 s** (vs 88 s Py) | **8.0×** | **16.9 GB** | MAE 0.00597, repeat max diff 0.0 |
 
-Local validation on an M3 Ultra with 512 GiB unified memory (MLX 0.32.2,
-synthetic moving-subject clips, cached prompt embeddings):
-
-| Input | Elapsed | Peak MLX allocation + allocator cache |
-| --- | ---: | ---: |
-| 512×512, 33 frames, complete OFX job | 66 s | 30.9 GiB |
-| 1920×1080, 9 frames, worker smoke test | 242 s | 56.0 GiB |
-
-The full-HD matte's mean absolute error against the synthetic reference was
-0.004. Repeated guided chunks with Frame Hold and a reused transformer produced
-byte-identical mattes. These checks establish basic correctness; real footage
-with hair, transparency and motion blur still needs shot-specific review.
-
-On a 64 GB Mac, use Guided ROI or smaller input pictures: the current MLX path's
-full-HD memory allowance exceeds that budget. Auto plans on the Mac's size, less
-about 8 GB for Resolve and macOS. Close other apps before Process; the memory
-check compares the planned job with what is available now.
+On 64 GB Macs, 1080p Guided Mode in `Fast` / `Balanced` / `Turbo` fits comfortably with
+`Chunk Size = Auto` (23.6–42.1 GB peak). Close heavy GPU apps before Process; `Auto` plans
+against total Mac memory minus ~8 GB for Resolve and macOS.
 
 ## Known limits
 

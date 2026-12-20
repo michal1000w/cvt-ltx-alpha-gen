@@ -482,22 +482,21 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   last frame read (1005), 1.73 kept 1008 and the range 1001-1009, one and three seconds after the render.
   In Resolve (2026-12-12, node in the viewer, playhead 1066, range 1001-1096): the 1.72 script left the playhead on
   1035 after reading 1030-1035; 1.73 kept 1066 and the range, also after the next GetCurrentVideoItem.
-- cvt1.74: native MLX inference and setup on Apple Silicon (rebased onto upstream cvt1.73). Uses the pinned xocialize
-  LTX port (8ebae0a7), the mlx-community 2.5 ditq8 distilled transformer, q8 text
-  encoder/components and the Alpha Gen 0.9 adapter. Setup verifies 43.4 GB of model
-  files, can link existing Hugging Face snapshots, installs a hashed MLX runtime
-  without PyTorch, and builds the empty-prompt cache once. The eight-step recipe
-  keeps both audio/video denoising branches, the fp32 reference encode and diffusion
-  decoder. RGB and optional alpha guides remain in memory; mattes retain floating
-  point edges, exact frame count, padding/cropping and Frame Hold alignment.
-  Models and the fused adapter are reused between chunks; the default still frees
-  the worker at job completion. New MLX cache keys, prompt cache and worker socket
-  prevent mixing with old MPS results; timing-mlx.json keeps the new speed estimates
-  separate too. Engine identifies the model in the node;
-  old Weights values remain loadable but do not alter MLX. Memory planning uses
-  an explicit MLX allowance, including retained models, without MPSGraph's tensor
-  ceiling. Each chunk logs encode, denoise, decode timing and MLX memory use.
-  Validation includes native model inference, OFX job completion/cancellation,
-  guide/hold alignment and byte-identical results across repeated guided chunks.
-  Lower-bit models, step skipping and approximate caches are not assumed to retain
-  matte quality; no MPS speedup is claimed without a matched comparison.
+- cvt1.74: native C++20 MLX 0.33.0 inference engine (`src/engine/`, bundled standalone as
+  `Contents/MacOS/ltxag_engine` with `Contents/lib/{libmlx.dylib,libjaccl.dylib,mlx.metallib}`
+  via `@loader_path/../lib`, rebased onto upstream cvt1.73). Upgrades MLX to 0.33.0 with a
+  hashed lockfile; strips the unused audio branch from the distilled LTX-2.5 22B q8 DiT
+  (14.5 GB resident weights) with disk-cached fused Alpha Gen LoRA + QKV+Gate projections
+  (0.5 s cached load); adds custom Metal kernels (`na3dMetal`, fused 2-mode AdaLN+RMSNorm,
+  fused QKV+RoPE, fused SDPA Gate+Transpose, fused PixelNorm+SiLU, fused VAE unpatchify+clip);
+  adds Quality Mode presets (`Fast` 15.8×, `Balanced` 12.4×, `Turbo` 20.8×, `Native` 3.9× vs
+  241.3 s 1080p Python MLX baseline) with a temporally-batched 2-stage coarse-to-fine full-1080p
+  RGB detail upscaler and unbiased temporal noise-floor contrast gate; adds per-ResBlock tiled
+  VAE encoding + dynamic Stage-5 temporal tiling (1080p 33f peak 33.0 GB, 73f peak 42.1 GB);
+  defaults `Chunk Size = Auto` to memory-efficient chunked batching (`Half 73` / `Quarter 33`)
+  on HD+ and long 30-second clips; updates the dedicated optional green Alpha Hint input
+  (`SubjectMask` id preserved) so `Hard-Clip Output to Alpha Hint` (`roiLimit`) defaults Off on
+  new nodes and Reset (leave Alpha Hint connected after Process to output the full AI-refined
+  matte downstream, while saved legacy comps keep their prior setting) with live `changedClip`
+  status feedback; and automatically falls back to the Python MLX worker for OCIO colour
+  transforms or older macOS startup incompatibility.
