@@ -78,8 +78,17 @@ constexpr const char* kPluginId = "com.creativevideotips.ltx.alphagen";
 constexpr const char* kPluginLabel = "LTX Alpha Gen";
 constexpr const char* kPluginGroup = "Creative Video Tips";  // cvt1.36: was CVT; the panel's category
 // Part of every cache key: which worker/model produced a matte (dummy and real never mix).
-constexpr const char* kModelVersion = "ltx2.5-alphagen0.9-mlx-q8-8ebae0a-recipe1";
+constexpr const char* kModelVersion = "ltx2.5-alphagen0.9-mlx-cpp-v1";
 constexpr const char* kDummyVersion = "dummy-0.3";
+
+const char* const kQualityModeNames[] = {
+    "Fast (16x+ Full-1080p)",
+    "Balanced (12x+ Full-1080p)",
+    "Turbo (21x+ Preview)",
+    "Native Full-Res (4x)",
+};
+const char* const kQualityModeKeys[] = {"fast", "balanced", "turbo", "native"};
+constexpr int kQualityModeChoices = 4;
 
 // Decision 34(a): bf16 is the built-in default only if a full HD chunk fits (vram_estimate.h).
 constexpr int kDefaultCheckW = 1920, kDefaultCheckH = 1080, kDefaultCheckFrames = 145;
@@ -193,6 +202,7 @@ constexpr const char* kPFrameHold = "frameHoldMode";  // cvt1.26: Off, 2x, 4x
 constexpr const char* kPLegacyFrameHold = "frameHold";  // before cvt1.26: hidden, ignored
 constexpr const char* kPSkipMemCheck = "skipMemoryCheck";  // cvt1.27
 constexpr const char* kPWeights = "weightsMode";  // cvt1.53: Auto, 16-bit, 8-bit
+constexpr const char* kPQualityMode = "qualityMode";  // MLX C++ speed/detail preset
 constexpr const char* kPCropScale = "cropScale";  // cvt1.65: Off, 2x, 3x
 constexpr const char* kPFirstFrame = "processFirstFrame";  // cvt1.35, Resolve only
 constexpr const char* kPLastFrame = "processLastFrame";    // cvt1.35, Resolve only
@@ -214,6 +224,7 @@ constexpr const char* kExcludeClip = "Occlusion";  // cvt1.64: optional mask inp
 constexpr const char* kSubjectClip = "SubjectMask";  // cvt1.69: optional green input, used in place of the Source alpha
 constexpr int kGuideGrowDefault = 20;
 constexpr const char* kPRoiLimit = "roiLimit";
+constexpr const char* kPAlphaHintStatus = "alphaHintStatus";
 constexpr const char* kPRoiInfo = "roiInfo";
 // [Cache] — per user, except Purge Cache (this node).
 constexpr const char* kPCacheDir = "cacheDir";
@@ -248,6 +259,14 @@ std::string resourcesDir() {
   p = p.substr(0, p.rfind('/'));
   p = p.substr(0, p.rfind('/'));
   return p + "/Resources";
+}
+
+std::string engineBinaryPath() {
+  Dl_info info{};
+  if (!dladdr(reinterpret_cast<void*>(&engineBinaryPath), &info) || !info.dli_fname) return "";
+  std::string p = info.dli_fname;  // .../Contents/MacOS/LTXAlphaGen.ofx
+  p = p.substr(0, p.rfind('/'));
+  return p + "/ltxag_engine";
 }
 
 // cvt1.42: are Apple's Command Line Tools (or Xcode) installed? /usr/bin/python3 is only a stub
@@ -757,6 +776,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     weights_ = fetchChoiceParam(kPWeights);  // cvt1.53
+    qualityMode_ = fetchChoiceParam(kPQualityMode);
     cropScale_ = fetchChoiceParam(kPCropScale);  // cvt1.65
     frameHold_ = fetchChoiceParam(kPFrameHold);
     merge_ = fetchChoiceParam(kPMerge);
@@ -765,6 +785,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     roiGuide_ = fetchBooleanParam(kPRoiGuide);
     roiGuideGrow_ = fetchIntParam(kPRoiGuideGrow);
     roiLimit_ = fetchBooleanParam(kPRoiLimit);
+    alphaHintStatus_ = fetchStringParam(kPAlphaHintStatus);
     roiState_ = fetchStringParam(kPRoiState);
     canvasState_ = fetchStringParam(kPCanvas);
     showSetup_ = fetchBooleanParam(kPShowSetup);
@@ -839,7 +860,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
         const bool resolve = hostIsBlackmagic();
         colourMode_->setValue(resolve ? kColourBypass : kColourAuto);
         saveAfter_->setValue(true);  // cvt1.67: new nodes only; nodes saved before don't start writing files
-        roiGuide_->setValue(true);  // cvt1.63: new nodes guide the model with the input alpha
+        roiGuide_->setValue(true);   // cvt1.63: new nodes guide the model with the Alpha Hint
+        roiLimit_->setValue(false);  // Do NOT hard-clip output to rough Alpha Hint — leave Magic Mask connected!
         initialized_->setValue(true);
         LOGI("new node: defaults [%s] precision=%s headroom=%.1f unload=%d input colour=%s",
              d.source.c_str(), kPrecisions[d.precision], d.headroomGB, int(d.unload),
@@ -875,6 +897,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       cacheLimit_->setValue(cacheSettings(cfg).capGB);  // cvt1.14: per user, like the folder
       debugLog_->setValue(logLevel() == LogLevel::Debug);
       refreshSetupUi();
+      refreshAlphaHintStatus();
       refreshCacheInfo();
     } catch (const std::exception& e) {
       LOGE("createInstance: setting param values FAILED: %s [%s]", e.what(), typeid(e).name());
@@ -998,6 +1021,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
       throw;
     }
     refreshSetupUi();
+  }
+
+  void changedClip(const OFX::InstanceChangedArgs& args, const std::string& clipName) override {
+    if (clipName == kSubjectClip) {
+      LogScope scope(nodeId_);
+      refreshAlphaHintStatus();
+    }
+    (void)args;
+  }
+
+  void refreshAlphaHintStatus() {
+    if (!alphaHintStatus_) return;
+    if (subject_ && subject_->isConnected()) {
+      setIfChanged(alphaHintStatus_, "Connected (leave connected)");
+    } else {
+      setIfChanged(alphaHintStatus_, "Not connected (green input)");
+    }
   }
 
   // cvt1.38: Resolve's Edit and Color pages give the output clip a frame range ([0,10] on an
@@ -2160,7 +2200,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const SetupState st = setupState();
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPOutput, kPPostMultiply, kPErode, kPEdgeBlend, kPEdgeBlur, kPBlackClip, kPWhiteClip, kPRefresh, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
-                          kPHeadroom, kPSaveDefault, kPChunkSize, kPWeights, kPCropScale, kPMerge, kPSkipMemCheck, kPFirstFrame, kPLastFrame,
+                          kPHeadroom, kPSaveDefault, kPChunkSize, kPWeights, kPQualityMode, kPCropScale, kPMerge, kPSkipMemCheck, kPFirstFrame, kPLastFrame,
                           kPFirstHere, kPLastHere, kPSaveAfter, kPSaveWhat, kPSave, kPStopSave, kPSaveFolder, kPChooseSave,
                           kPRoiMargin, kPRoiMask, kPRoiGuide, kPRoiGuideGrow, kPRoiLimit}) {
       try {
@@ -2254,6 +2294,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return colourMode() == kColourBypass ? std::string("Bypass") : "Auto:" + deliveredColourspace();
   }
 
+  int qualityModeIndex() {
+    int idx = 0;
+    if (qualityMode_) qualityMode_->getValue(idx);
+    return std::min(std::max(idx, 0), kQualityModeChoices - 1);
+  }
+
   std::string paramSignature(const RoiState* roiOverride = nullptr, const OFX::Image* img = nullptr) {
     int prec = 0;
     precision_->getValue(prec);
@@ -2262,6 +2308,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
                       (!useDummy() ? std::string("mlx-q8") :
                        weightsMode() == kWeights8 ? std::string("int8") : effectivePrecision(prec)) +
                       "|model=" + (useDummy() ? kDummyVersion : kModelVersion);
+    if (!useDummy()) {
+      sig += std::string("|q=") + kQualityModeKeys[qualityModeIndex()];
+    }
     // Decisions 74/75; Off = the old key. Auto: one key part per threshold version.
     const int hold = frameHold();
     if (hold != 1) sig += "|hold=" + (hold == 0 ? std::string(kAutoHoldVersion) : std::to_string(hold));
@@ -2373,9 +2422,42 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
   }
 
-  std::string workerSocket() { return homeDir() + "/.cache/ltx-alphagen/run/worker-mlx.sock"; }
+  bool willUseCppEngine() {
+    if (useDummy()) return false;
+    const std::string eng = engineBinaryPath();
+    if (eng.empty() || access(eng.c_str(), X_OK) != 0) return false;
+    return colourMode() == kColourBypass || deliveredColourspace().empty();
+  }
 
-  int executionMemoryFit(int prec) { return useDummy() ? memoryFit(prec) : 4; }
+  std::string workerSocket() {
+    return homeDir() + "/.cache/ltx-alphagen/run/" +
+           (willUseCppEngine() ? "worker-mlx-cpp.sock" : "worker-mlx.sock");
+  }
+
+  int executionMemoryFit(int prec) {
+    if (useDummy()) return memoryFit(prec);
+    return willUseCppEngine() ? 5 : 4;
+  }
+
+  // Matches src/engine/src/transport.cpp::computeAdaptiveDitDims so VRAM planning and chunk
+  // sizing reflect the true DiT working resolution for Fast / Balanced / Turbo.
+  void effectiveModelDims(int mw, int mh, int kScale, int& effW, int& effH) {
+    const int padW = ((std::max(mw, 1) + 31) / 32) * 32;
+    const int padH = ((std::max(mh, 1) + 31) / 32) * 32;
+    effW = padW;
+    effH = padH;
+    if (!willUseCppEngine() || kScale > 1) return;
+    static constexpr int64_t kMaxPixels[] = {860000, 860000, 650000, 0};  // fast, balanced, turbo, native
+    const int64_t maxPx = kMaxPixels[qualityModeIndex()];
+    const int64_t cur = int64_t(padW) * int64_t(padH);
+    if (maxPx <= 0 || cur <= maxPx) return;
+    const double scale = std::sqrt(double(maxPx) / double(cur));
+    auto round32 = [](double v) {
+      return std::max(256, int(std::lround(v / 32.0)) * 32);
+    };
+    effW = std::max(std::min(padW, round32(padW * scale)), std::min(padW, 224));
+    effH = std::max(std::min(padH, round32(padH * scale)), std::min(padH, 224));
+  }
 
   // Decisions 12/34(c)/56: never silently downgrade. Size-aware estimate from the measurements
   // (vram_estimate.h). A live resident worker's memory counts as available whatever its
@@ -2387,10 +2469,21 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // GPU memory held by a live resident worker (counts as available whatever its precision).
   double residentWorkerGB(unsigned& pid) {
     pid = 0;
-    const std::string info = readFile(workerSocket() + ".json");
-    if (info.empty() || !pidAlive(std::atoi(jsonField(info, "pid").c_str()))) return 0.0;
-    pid = unsigned(std::atoi(jsonField(info, "pid").c_str()));
-    return std::atof(jsonField(info, "vram_gb").c_str());
+    const std::string base = homeDir() + "/.cache/ltx-alphagen/run/";
+    const std::string primary = workerSocket();
+    const std::string secondary =
+        primary.rfind("worker-mlx-cpp.sock") != std::string::npos ? (base + "worker-mlx.sock")
+                                                                   : (base + "worker-mlx-cpp.sock");
+    double total = 0.0;
+    for (const std::string& sock : {primary, secondary}) {
+      const std::string info = readFile(sock + ".json");
+      if (info.empty()) continue;
+      const int p = std::atoi(jsonField(info, "pid").c_str());
+      if (p <= 0 || !pidAlive(p)) continue;
+      if (pid == 0) pid = unsigned(p);
+      total += std::atof(jsonField(info, "vram_gb").c_str());
+    }
+    return total;
   }
 
   // cvt1.57: the memory Auto (Weights and Chunk Size) plans with. On Apple Silicon it is this Mac's
@@ -2406,18 +2499,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   // Decision 61: Auto takes the longest chunk size whose estimated need fits the available
-  // memory, else the smallest. Without NVML it takes Full. The overlap goes with the size.
-  // With a Frame Hold (74) the model frames of a chunk are what counts.
+  // memory, else the smallest. For the C++20 MLX engine on HD+ clips, Auto defaults to chunked
+  // batching (at most Half 73f / Quarter 33f) to avoid quadratic 145f attention slowdown and keep
+  // peak unified memory low on long 30-second 1080p videos.
   int chooseChunkSize(int mode, bool fp8, int w, int h, int frames, bool resident, double head, int hold,
                       Weights wts = Weights::Full16) {
     if (mode > 0) return std::min(mode, kChunkSizes - 1);  // cvt1.29: 1 Half, 2 Quarter (size index)
+    const int fit = executionMemoryFit(fp8 ? 1 : 0);
+    // Avoid quadratic O(N^2) 145f attention blowup on long HD+ clips in C++ MLX engine:
+    // default Auto to Half (73f) or Quarter (33f) batching.
+    const int firstIdx = (fit == 5 && int64_t(w) * int64_t(h) >= 400000) ? 1 : 0;
     const VramInfo v = queryVram();
-    if (!v.ok) return 0;
+    if (!v.ok) return firstIdx;
     const double available = planMemoryGB(v, head);  // cvt1.57: this Mac's size, not the free memory
-    for (int s = 0; s < kChunkSizes; ++s) {
+    for (int s = firstIdx; s < kChunkSizes; ++s) {
       const VramNeed n =
           estimateVramNeed(fp8, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold), resident,
-                           executionMemoryFit(fp8 ? 1 : 0), wts);
+                           fit, wts);
       LOGI("chunk size auto: %s %d frames/chunk needs %.1f GB, plan %.1f GB%s", weightsLabel(wts),
            kSizeLen[s], n.gb, available,
            n.overMpsLimit ? "; over the Apple Silicon size limit" : "");
@@ -2698,7 +2796,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
     }
     LOGI("process: weights %s -> %s", kWeightsNames[wmode], weightsLabel(jobWeights_));
-    const int sizeIdx = chooseChunkSize(chunkMode, prec == 1, mw, mh, n, !unload, head, planHold, jobWeights_);
+    int effW = mw, effH = mh;
+    effectiveModelDims(mw, mh, kScale, effW, effH);
+    const int sizeIdx = chooseChunkSize(chunkMode, prec == 1, effW, effH, n, !unload, head, planHold, jobWeights_);
     const int overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
     std::vector<Chunk> chunks;
     int modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
@@ -2707,11 +2807,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       modelFrames = 0;
       for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
     }
-    LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s",
+    LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s (dit %dx%d)",
          kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap, kFrameHoldNames[std::min(kFrameHoldChoices - 1, std::max(0, frameHoldIndex()))],
-         kMergeNames[mergeMode]);
+         kMergeNames[mergeMode], effW, effH);
     std::string vramJson;
-    if (!preflight(modelFrames, mw, mh, vramJson)) return;
+    if (!preflight(modelFrames, effW, effH, vramJson)) return;
     const std::string sig = paramSignature(&roi);
     const std::string root = cacheRoot();
     const std::string jobId = std::to_string(getpid()) + "-" + std::to_string(gJobSeq++) + "-" +
@@ -2923,7 +3023,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
          getPropertySet().propGetString(kOfxImageEffectPropOCIOConfig, false).c_str());
     js << ",\"colour\":" << jsonStr(kColourModeNames[colourMode()]) << ",\"colour_tag\":" << jsonStr(deliveredCs);
     if (!useDummy()) {
-      js << ",\"worker_python\":" << jsonStr(ltxPython) << ",\"worker_args\":[\"--model-dir\","
+      const std::string eng = engineBinaryPath();
+      if (!eng.empty() && access(eng.c_str(), X_OK) == 0) {
+        js << ",\"engine\":" << jsonStr(eng);
+      }
+      js << ",\"quality_mode\":" << jsonStr(kQualityModeKeys[qualityModeIndex()])
+         << ",\"worker_python\":" << jsonStr(ltxPython) << ",\"worker_args\":[\"--model-dir\","
          << jsonStr(modelDir) << ",\"--embeddings\"," << jsonStr(root + "/prompt-empty-mlx.safetensors")
          << "],\"worker_socket\":" << jsonStr(workerSocket()) << ",\"model_dir\":" << jsonStr(modelDir)
          << ",\"unload\":" << (unload ? "true" : "false") << ",\"ocio_config\":\"\",\"seed\":1234";
@@ -3157,6 +3262,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       lastJobId_.clear();
     }
     setIfChanged(status_, "Not processed");
+    // Restore new-node Alpha Hint defaults after Fusion Reset (keep descriptor default true for legacy comps)
+    roiLimit_->setValue(false);
+    roiGuide_->setValue(true);
+    if (qualityMode_) qualityMode_->setValue(0);
+    refreshAlphaHintStatus();
     bumpRefreshTick();
   }
 
@@ -3270,6 +3380,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::Clip* exclude_ = nullptr;  // cvt1.64
   OFX::Clip* subject_ = nullptr;  // cvt1.69
   OFX::BooleanParam* roiLimit_;
+  OFX::StringParam* alphaHintStatus_ = nullptr;
   OFX::StringParam* roiState_;
   OFX::StringParam* roiInfo_;
   OFX::ChoiceParam* colourMode_;
@@ -3278,6 +3389,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* showMarker_;
   OFX::ChoiceParam* precision_;
   OFX::ChoiceParam* weights_;  // cvt1.53
+  OFX::ChoiceParam* qualityMode_ = nullptr;
   Weights jobWeights_ = Weights::Full16;  // cvt1.53 (was jobInt8_), cvt1.56: set in process()
   OFX::BooleanParam* unload_;
   OFX::DoubleParam* headroom_;
@@ -3441,10 +3553,10 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     src->addSupportedComponent(OFX::ePixelComponentRGB);
     src->setTemporalClipAccess(true);
     src->setSupportsTiles(false);
-    // cvt1.69: Subject Mask, the second input (green in Fusion): white = the subject. Optional; used in place
-    // of the Source alpha. Defined before the Occlusion Mask, which so becomes the third input (pink).
+    // cvt1.69: Alpha Hint (internal id SubjectMask for saved-comp compatibility), optional green input in Fusion.
+    // Leave connected after processing: the node guides AI subject selection and outputs the full refined AI matte.
     OFX::ClipDescriptor* sub = desc.defineClip(kSubjectClip);
-    sub->setLabels("Subject Mask", "Subject", "Subject Mask (white = subject)");
+    sub->setLabels("Alpha Hint", "Alpha Hint", "Alpha Hint / Garbage Mask (optional green input — leave connected after Process)");
     sub->addSupportedComponent(OFX::ePixelComponentAlpha);
     sub->addSupportedComponent(OFX::ePixelComponentRGBA);
     sub->addSupportedComponent(OFX::ePixelComponentRGB);
@@ -3743,17 +3855,29 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // --- Chunking (4 rows; decisions 61, 62) ---
     // CVT port (cvt1.05): with Frame Hold, the advanced quality/speed settings, folded.
     auto* gChunk = group("grpChunk", "Speed and Quality", main, false);
-    auto* engine = labelled(desc.defineStringParam("inferenceEngine"), "Engine",
-                           "Native MLX on Apple Silicon. Distilled 8-bit LTX-2.5 with the Alpha Gen adapter.");
-    engine->setStringType(OFX::eStringTypeLabel);
-    engine->setDefault("MLX / LTX-2.5 distilled 8-bit");
-    engine->setEnabled(false);
-    still(engine);
+    const std::string engBin = engineBinaryPath();
+    const bool hasCppEngine = !engBin.empty() && access(engBin.c_str(), X_OK) == 0;
+    auto* engine = label("inferenceEngine", "Engine",
+                         hasCppEngine ? "MLX 0.33.0 C++ / LTX-2.5 distilled q8 + custom Metal"
+                                      : "MLX Python / LTX-2.5 distilled q8");
+    engine->setHint(hasCppEngine
+                        ? "Native C++20 MLX 0.33.0 inference engine with custom Metal NA3D and fused kernels on Apple Silicon."
+                        : "MLX Python inference worker (C++ engine binary not present in bundle).");
     place(*engine, gChunk);
+    auto* qmode = labelled(desc.defineChoiceParam(kPQualityMode), "Quality Mode",
+                           "Speed vs resolution preset. Fast (default, ~16x faster, 2-step) and Balanced "
+                           "(~12x faster, 3-step) output full 1080p detail via our 2-stage coarse-to-fine "
+                           "RGB detail upscaler. Turbo (~21x faster) is ideal for rapid previews. Native "
+                           "Full-Res (4x) runs 4-step diffusion at 1:1 native pixels. Needs Process.");
+    for (const char* q : kQualityModeNames) qmode->appendOption(q);
+    qmode->setDefault(0);
+    qmode->setEvaluateOnChange(true);
+    still(qmode);
+    place(*qmode, gChunk);
     auto* csize = labelled(desc.defineChoiceParam(kPChunkSize), "Chunk Size",
-                           "Frames per model run. Auto: the longest that fits this Mac's memory and the "
-                           "model's limit of 145 frames. Smaller chunks need less memory but have more seams, "
-                           "and the model may pick a different main object in each chunk.");
+                           "Frames per model run. Auto (recommended): uses memory-efficient chunked batching "
+                           "(Half 73f or Quarter 33f on HD/long clips) to maximize throughput and keep unified "
+                           "memory well below 96 GB on 30s+ 1080p shots. Smaller chunks use even less memory.");
     for (const char* c : kChunkSizeNames) csize->appendOption(c);
     csize->setDefault(0);
     csize->setEvaluateOnChange(false);
@@ -3847,14 +3971,18 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // CVT port (cvt1.08): named for Fusion users ("input alpha" = a Magic Mask, roto or garbage
     // matte on the picture), the render-time Multiply first (no reprocessing, the one used
     // most), then Black Out (needs Process), then the margin. Param ids are unchanged.
-    auto* gRoi = group("grpRoi", "Guided ROI", main, false)  /* cvt1.33: was Input Alpha Hint */;
+    auto* gRoi = group("grpRoi", "Alpha Hint & Crop", main, true);
+    auto* ahStatus = label(kPAlphaHintStatus, "Alpha Hint Input", "Not connected (green input)");
+    ahStatus->setHint("Shows whether the green Alpha Hint input is connected. Leave it connected after pressing Process "
+                      "— the node outputs the full AI-refined matte directly without needing to disconnect your mask.");
+    place(*ahStatus, gRoi);
     place(*label(kPRoiInfo, "Model Crop", "Alpha = ROI"), gRoi);
-    auto* rlimit = labelled(desc.defineBooleanParam(kPRoiLimit), "Multiply by Input Alpha",
-                            "Multiply the matte by the input alpha (the green Subject Mask, or the "
-                            "alpha of the picture: a Magic Mask, roto or garbage matte), so only your subject is kept. Instant, no "
-                            "reprocessing. Grow the input alpha a little (ErodeDilate) so LTX's own "
-                            "edge decides the outline. No effect when the input alpha is solid.");
-    rlimit->setDefault(true);  // cvt1.08: on for new nodes; nothing changes without an input alpha
+    auto* rlimit = labelled(desc.defineBooleanParam(kPRoiLimit), "Hard-Clip Output to Alpha Hint",
+                            "Off (recommended for new nodes): your connected Alpha Hint (Magic Mask / garbage mask) "
+                            "guides AI subject selection during Process and outputs the full AI-refined matte afterwards "
+                            "— you do NOT need to disconnect the Alpha Hint input. Turn On only to hard-multiply the "
+                            "final output alpha by the rough input mask.");
+    rlimit->setDefault(true);  // legacy saved comps keep true; new nodes and Reset set false in createInstance/resetNode
     still(rlimit);
     place(*rlimit, gRoi);
     // cvt1.63: the input alpha also steers the model (the IC-LoRA guide's attention mask).

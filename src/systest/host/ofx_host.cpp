@@ -809,6 +809,19 @@ void Instance::connectClip(const std::string& clip, FrameSource src) {
   if (src) extra_[clip] = std::move(src);
   else extra_.erase(clip);
   it->second->props.setInt(kOfxImageClipPropConnected, extra_.count(clip) ? 1 : 0);
+  // Notify the plugin just as Fusion/Resolve do when a clip is connected or disconnected.
+  PropSet in;
+  in.setStr(kOfxPropType, kOfxTypeClip);
+  in.setStr(kOfxPropName, clip);
+  in.setStr(kOfxPropChangeReason, kOfxChangeUserEdited);
+  in.setDbl(kOfxPropTime, 0.0);
+  in.setDbl(kOfxImageEffectPropRenderScale, 1.0, 0);
+  in.setDbl(kOfxImageEffectPropRenderScale, 1.0, 1);
+  PropSet begin;
+  begin.setStr(kOfxPropChangeReason, kOfxChangeUserEdited);
+  dispatch(kOfxActionBeginInstanceChanged, &begin, nullptr);
+  dispatch(kOfxActionInstanceChanged, &in, nullptr);
+  dispatch(kOfxActionEndInstanceChanged, &begin, nullptr);
 }
 
 Image* Instance::makeSourceImage(int frame, const std::string& clip) {

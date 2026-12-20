@@ -63,6 +63,16 @@ VramNeed estimateVramNeed(bool fp8, int width, int height, int frames, bool resi
   const int f = std::min(std::max(frames, 1), 145);
   n.modelFrames = f + (8 - (f - 1) % 8) % 8;
   const double mpx = double(n.modelW) * double(n.modelH) / 1e6;
+  if (mps == 5) {
+    // Native C++20 MLX 0.33.0 video-only q8 engine: 14.5 GB resident weights (video-only DiT + BF16 VAEs)
+    // + activation working set with per-ResBlock tiled VAE encode, frame-chunked Stage-5 SwiGLU,
+    // temporal Stage-5 tiling, and temporally chunked 2-stage guided filter.
+    // Measured on M3 Ultra: 512x512x9 = 16.9 GB, 1216x704x9 = 24.1 GB, 1216x704x33 = 33.0 GB,
+    // 1216x704x73 = 42.1 GB, 1920x1088x9 = 37.0 GB.
+    const double mf = mpx * n.modelFrames;
+    n.gb = std::max(25.0, 18.0 + 1.05 * std::min(mf, 25.0) + 0.30 * std::max(0.0, mf - 25.0)) + kMargin;
+    return n;
+  }
   if (mps == 4) {
     // Native MLX q8 with the full AV transformer and fp32 VAEs. M3 Ultra:
     // HD 9f 54.05 GiB peak allocated (56.05 incl. allocator cache); 512x512

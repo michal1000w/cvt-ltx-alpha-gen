@@ -99,7 +99,7 @@ class Tracker:
     DECODE_PER_STEP = 1.4  # decode time / one step time before a chunk has finished (HD profile: 10.5 / 7.5 s)
 
     def __init__(self, chunks: list, frames: int, holds: list | None = None, mpx: float = 0.0,
-                 prior: dict | None = None) -> None:
+                 prior: dict | None = None, expected_steps: int = 8) -> None:
         self.chunks, self.frames = chunks, frames
         self.holds = list(holds) if holds else [1] * len(chunks)
         # A chunk costs its model frames: with a Frame Hold (74/75) a short chunk can cost as much
@@ -109,6 +109,7 @@ class Tracker:
         # CVT port (cvt1.15): this Mac's speed from earlier jobs (timing.json), so there is an
         # estimate before step 2; mpx = the model's picture size in megapixels.
         self.mpx, self.prior = mpx, prior or {}
+        self.expected_steps = max(1, int(expected_steps))
         self.chunk_steps: list[float] = []  # this chunk's step 2+ times
         self.samples: list[dict] = []        # per finished chunk: rate, pre and post ratios
         self.t0 = time.time()
@@ -195,7 +196,7 @@ class Tracker:
             step = self._prior_step()
             if step is None:
                 return None
-        steps = self.steps or 8
+        steps = self.steps or self.expected_steps
         post = (self.post if self.post is not None
                 else self.prior.get("post", self.DECODE_PER_STEP) * step)
         pre = self.pre if self.pre is not None else self.prior.get("pre", 0.0) * step
@@ -231,34 +232,89 @@ class Tracker:
             return self._fraction(), " · ".join(parts)
 
 
-# MLX has its own timings: old MPS rates would give misleading first-job ETAs.
+# MLX C++ and Python engines keep separate timings (and per quality mode for C++) so old rates never skew ETAs.
 TIMING_PATH = os.path.expanduser("~/.config/ltx-alphagen/timing-mlx.json")
+TIMING_PATH_CPP_PREFIX = os.path.expanduser("~/.config/ltx-alphagen/timing-mlx-cpp")
 
 
-def load_timing() -> dict:
+def _cpp_timing_path(quality_mode: str) -> str:
+    mode = quality_mode if quality_mode in ("fast", "balanced", "turbo", "native") else "fast"
+    return f"{TIMING_PATH_CPP_PREFIX}-{mode}.json"
+
+
+def _resolve_cpp_mlx_lib(worker_python: str) -> str | None:
+    """Locate MLX 0.33.* lib directory (with libmlx.dylib and mlx.metallib) without importing Metal."""
+    if not worker_python:
+        return None
+    venv_root = os.path.dirname(os.path.dirname(os.path.abspath(worker_python)))
+    lib_dir = os.path.join(venv_root, "lib")
+    if not os.path.isdir(lib_dir):
+        return None
+    for py_dir in sorted(os.listdir(lib_dir)):
+        if not py_dir.startswith("python"):
+            continue
+        sp = os.path.join(lib_dir, py_dir, "site-packages")
+        mlx_lib = os.path.join(sp, "mlx", "lib")
+        if not (os.path.isfile(os.path.join(mlx_lib, "libmlx.dylib"))
+                and os.path.isfile(os.path.join(mlx_lib, "mlx.metallib"))):
+            continue
+        # Verify MLX 0.33.* ABI from package metadata or _version.py
+        ver = ""
+        vfile = os.path.join(sp, "mlx", "_version.py")
+        if os.path.isfile(vfile):
+            try:
+                with open(vfile, encoding="utf-8") as vf:
+                    for line in vf:
+                        if "__version__" in line and "=" in line:
+                            ver = line.split("=", 1)[1].strip().strip("\"'")
+                            break
+            except OSError:
+                pass
+        if not ver:
+            try:
+                for entry in os.listdir(sp):
+                    if entry.startswith("mlx-") and entry.endswith(".dist-info"):
+                        meta = os.path.join(sp, entry, "METADATA")
+                        with open(meta, encoding="utf-8") as mf:
+                            for line in mf:
+                                if line.startswith("Version:"):
+                                    ver = line.split(":", 1)[1].strip()
+                                    break
+                        if ver:
+                            break
+            except OSError:
+                pass
+        if ver.startswith("0.33."):
+            return mlx_lib
+        log.warn(f"C++ MLX engine ABI check: found MLX {ver or 'unknown'} in {py_dir} (need 0.33.*)")
+        continue
+    return None
+
+
+def load_timing(path: str = TIMING_PATH) -> dict:
     """cvt1.15: this Mac's speed from earlier jobs ({} if none yet or unreadable)."""
     try:
-        with open(TIMING_PATH) as f:
+        with open(path) as f:
             t = json.load(f)
         return t if isinstance(t, dict) and t.get("rate", 0) > 0 else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_timing(new: dict | None) -> None:
+def save_timing(new: dict | None, path: str = TIMING_PATH) -> None:
     """Blends this job's speed into timing.json (60 % new), so it follows the Mac without
     jumping on one odd run."""
     if not new or new.get("rate", 0) <= 0:
         return
-    old = load_timing()
+    old = load_timing(path)
     merged = {k: (0.6 * new[k] + 0.4 * old[k]) if k in old else new[k] for k in ("rate", "pre", "post")}
     merged["jobs"] = int(old.get("jobs", 0)) + 1
     try:
-        os.makedirs(os.path.dirname(TIMING_PATH), exist_ok=True)
-        tmp = TIMING_PATH + f".tmp{os.getpid()}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + f".tmp{os.getpid()}"
         with open(tmp, "w") as f:
             json.dump(merged, f)
-        os.replace(tmp, TIMING_PATH)
+        os.replace(tmp, path)
         log.info(f"timing: {merged['rate']:.4f} s per step per Mpx-frame, pre {merged['pre']:.1f} / "
                  f"post {merged['post']:.1f} steps ({merged['jobs']} job(s))")
     except OSError as exc:
@@ -376,10 +432,12 @@ def pid_alive(pid: int) -> bool:
 class ResidentChannel:
     """Real worker: the resident server. Starts it when needed, then streams one job."""
 
-    def __init__(self, m: dict, request: dict, progress: "Progress", tracker: Tracker) -> None:
+    def __init__(self, m: dict, request: dict, progress: "Progress", tracker: Tracker,
+                 cpp_engine: str = "", cpp_mlx_lib: str = "") -> None:
         self.sock_path = m["worker_socket"]
         self.info_path = self.sock_path + ".json"
         self.m, self.request, self.progress, self.tracker = m, request, progress, tracker
+        self.cpp_engine, self.cpp_mlx_lib = cpp_engine, cpp_mlx_lib
         self.lines: queue.Queue = queue.Queue()
         self.server_pid = 0
         self.proc = None  # set when this job started the server: it is our child, so poll() reaps it
@@ -435,23 +493,37 @@ class ResidentChannel:
                          f"{info.get('precision')}, {info.get('vram_gb')} GB reserved)")
                 return
             m = self.m
-            cmd = [m["worker_python"], "-I", "-B", m["worker"], "--serve", self.sock_path,
-                   "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
-                   *m.get("worker_args", [])]
-            # MLX keeps the quantized transformer and fused adapter for
-            # all chunks in a job. "unload" still exits the server afterwards;
-            # it must not make every chunk reload the same model from disk.
-            if self.request.get("unload", True) and m["precision"] != "mlx-q8":
-                cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
-            out = open(os.path.join(os.path.dirname(self.sock_path), "worker.out"), "w")
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True)  # outlives this job when resident
+            env = None
+            if self.cpp_engine:
+                cmd = [self.cpp_engine, "--serve", self.sock_path,
+                       "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
+                       *m.get("worker_args", [])]
+                if self.cpp_mlx_lib:
+                    env = dict(os.environ)
+                    existing_dyld = env.get("DYLD_LIBRARY_PATH", "")
+                    env["DYLD_LIBRARY_PATH"] = (
+                        f"{self.cpp_mlx_lib}:{existing_dyld}" if existing_dyld else self.cpp_mlx_lib
+                    )
+            else:
+                cmd = [m["worker_python"], "-I", "-B", m["worker"], "--serve", self.sock_path,
+                       "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
+                       *m.get("worker_args", [])]
+                # MLX keeps the quantized transformer and fused adapter for
+                # all chunks in a job. "unload" still exits the server afterwards;
+                # it must not make every chunk reload the same model from disk.
+                if self.request.get("unload", True) and m["precision"] != "mlx-q8":
+                    cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
+            log_name = "worker-cpp.out" if self.cpp_engine else "worker.out"
+            log_path_file = os.path.join(os.path.dirname(self.sock_path), log_name)
+            with open(log_path_file, "w") as out:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                        env=env, start_new_session=True)  # outlives this job when resident
             self.server_pid, self.proc = proc.pid, proc
             log.info(f"started resident worker pid {proc.pid}: " + " ".join(cmd))
             deadline = time.time() + 120
             while time.time() < deadline and self._info().get("pid") != proc.pid:
                 if proc.poll() is not None:
-                    raise RuntimeError(f"worker exited at start (exit {proc.returncode}); see worker.out")
+                    raise RuntimeError(f"worker exited at start (exit {proc.returncode}); see {log_name}")
                 time.sleep(0.2)
 
     def _connect(self) -> socket.socket:
@@ -463,7 +535,8 @@ class ResidentChannel:
             if info.get("state") == "failed":
                 raise RuntimeError(f"worker failed to load: {info.get('message')}")
             if self.server_pid and not self._server_alive():
-                raise RuntimeError(f"worker pid {self.server_pid} died while loading; see worker.out")
+                log_name = "worker-cpp.out" if self.cpp_engine else "worker.out"
+                raise RuntimeError(f"worker pid {self.server_pid} died while loading; see {log_name}")
             if info.get("state") == "busy":
                 self.tracker.note("Waiting for the worker (busy with another job)")
             elif info.get("state") == "loading":
@@ -517,7 +590,8 @@ class ResidentChannel:
             return ""
         code = self.proc.returncode if self.proc is not None and self.proc.pid == self.server_pid else None
         how = f" (signal {-code})" if code is not None and code < 0 else ""
-        return f"the worker process (pid {self.server_pid}) ended unexpectedly{how}; see run/worker.out"
+        log_name = "worker-cpp.out" if self.cpp_engine else "worker.out"
+        return f"the worker process (pid {self.server_pid}) ended unexpectedly{how}; see run/{log_name}"
 
     def exit_text(self) -> str:
         return f"resident pid {self.server_pid} {'alive' if self._server_alive() else 'exited'}"
@@ -548,12 +622,42 @@ def main() -> int:
 
     progress = Progress(m.get("title", "LTX Alpha Gen"), ui)
     holds = m.get("holds") or [1] * len(chunks)
+    # Decide whether to route to the native C++20 MLX 0.33.0 engine (Bypass colour + ABI match)
+    # or fall back cleanly to Python ltx_worker.py (non-Bypass OCIO or ABI mismatch) on its own socket.
+    engine_bin = m.get("engine", "")
+    colour_mode = m.get("colour", "Bypass")
+    quality_mode = m.get("quality_mode", "fast")
+    cpp_mlx_lib = ""
+    use_cpp_engine = False
+    colour_tag = m.get("colour_tag", "")
+    colour_passthrough = (colour_mode == "Bypass") or (colour_mode == "Auto" and not colour_tag)
+    if engine_bin and os.path.isfile(engine_bin) and os.access(engine_bin, os.X_OK) and m.get("precision") == "mlx-q8":
+        if colour_passthrough:
+            bundled_lib = os.path.normpath(os.path.join(os.path.dirname(engine_bin), "..", "lib"))
+            if (os.path.isfile(os.path.join(bundled_lib, "libmlx.dylib"))
+                    and os.path.isfile(os.path.join(bundled_lib, "mlx.metallib"))):
+                use_cpp_engine = True
+                cpp_mlx_lib = ""  # loaded natively via @loader_path/../lib (SIP-safe)
+            else:
+                found_lib = _resolve_cpp_mlx_lib(m.get("worker_python", ""))
+                if found_lib:
+                    use_cpp_engine = True
+                    cpp_mlx_lib = found_lib
+        else:
+            log.info(f"colour={colour_mode} tag={colour_tag!r}: using Python worker for OCIO colour conversion")
+    if not use_cpp_engine and m.get("worker_socket", "").endswith("worker-mlx-cpp.sock"):
+        m["worker_socket"] = m["worker_socket"][:-len("worker-mlx-cpp.sock")] + "worker-mlx.sock"
+
     # cvt1.15: the real model's speed is remembered per Mac (timing.json) for an early estimate;
     # the dummy worker's speed is neither used nor saved.
-    real_model = os.path.basename(m.get("worker", "")) == "ltx_worker.py"
+    real_model = use_cpp_engine or os.path.basename(m.get("worker", "")) == "ltx_worker.py"
+    timing_path = _cpp_timing_path(quality_mode) if use_cpp_engine else TIMING_PATH
+    expected_steps = ({"fast": 2, "turbo": 2, "balanced": 3, "native": 4}.get(quality_mode, 2)) if use_cpp_engine else 8
     mw, mh = (int(m.get(k, 0)) for k in ("width", "height"))
     model_mpx = ((mw + 31) // 32 * 32) * ((mh + 31) // 32 * 32) / 1e6
-    tracker = Tracker(chunks, len(keys), holds, model_mpx, load_timing() if real_model else None)
+    tracker = Tracker(chunks, len(keys), holds, model_mpx,
+                      load_timing(timing_path) if real_model else None,
+                      expected_steps=expected_steps)
     ticking = threading.Event()
 
     def tick() -> None:
@@ -565,13 +669,31 @@ def main() -> int:
     vram_line = ""
     channel = None
     try:
-        if m.get("worker_python"):
+        if use_cpp_engine or m.get("worker_python"):
             request = {"job_id": job_id, "node_id": m.get("node_id", "-"), "in": m["input"],
-                       "chunks": chunks, "out_prefix": out_prefix, "colour": m.get("colour", "Bypass"),
-                       "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""), "precision": m["precision"],
-                       "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
-                       "seed": int(m.get("seed", 1234)), "holds": holds}
-            channel = ResidentChannel(m, request, progress, tracker)
+                       "chunks": chunks, "out_prefix": out_prefix, "colour": colour_mode,
+                       "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""),
+                       "precision": m["precision"], "model_dir": m["model_dir"],
+                       "unload": bool(m.get("unload", True)), "seed": int(m.get("seed", 1234)),
+                       "holds": holds, "quality_mode": quality_mode, "crop_scale": scale}
+            if use_cpp_engine:
+                try:
+                    channel = ResidentChannel(m, request, progress, tracker,
+                                              cpp_engine=engine_bin, cpp_mlx_lib=cpp_mlx_lib)
+                except RuntimeError as cpp_exc:
+                    if not m.get("worker_python"):
+                        raise
+                    log.warn(f"C++ MLX engine failed to start ({cpp_exc}); falling back to Python MLX worker")
+                    use_cpp_engine = False
+                    if m.get("worker_socket", "").endswith("worker-mlx-cpp.sock"):
+                        m["worker_socket"] = m["worker_socket"][:-len("worker-mlx-cpp.sock")] + "worker-mlx.sock"
+                    timing_path = TIMING_PATH
+                    with tracker.lock:
+                        tracker.expected_steps = 8
+                        tracker.prior = load_timing(timing_path)
+                    channel = ResidentChannel(m, request, progress, tracker)
+            else:
+                channel = ResidentChannel(m, request, progress, tracker)
         else:
             channel = SubprocessChannel(
                 [sys.executable, "-I", "-B", m["worker"], "--in", m["input"],
@@ -692,7 +814,7 @@ def main() -> int:
     ticking.set()
     progress.close()
     if real_model:
-        save_timing(tracker.timing())  # cvt1.15: also after a cancel (the finished chunks count)
+        save_timing(tracker.timing(), timing_path)  # cvt1.15: also after a cancel (the finished chunks count)
     if vram_line:
         record_vram(m, vram_line, state if not message.startswith("oom") else "oom")
     cache.clear_pending(root, keys)

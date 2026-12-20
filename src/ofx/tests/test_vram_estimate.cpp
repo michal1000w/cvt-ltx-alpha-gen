@@ -32,6 +32,20 @@ int main() {
     std::printf("FAIL MLX planning allowance\n");
     ++failures;
   }
+  // C++20 MLX 0.33.0 video-only engine (mps = 5): covers measured peaks and stays under 96 GB for HD 73f.
+  const auto cppSmall = estimateVramNeed(false, 512, 512, 9, true, 5, Weights::Int8);
+  const auto cppFast = estimateVramNeed(false, 1216, 704, 9, true, 5, Weights::Int8);
+  const auto cppFast33 = estimateVramNeed(false, 1216, 704, 33, true, 5, Weights::Int8);
+  const auto cppFast73 = estimateVramNeed(false, 1216, 704, 73, true, 5, Weights::Int8);
+  const auto cppHD9 = estimateVramNeed(false, 1920, 1080, 9, true, 5, Weights::Int8);
+  const auto cppHD73 = estimateVramNeed(false, 1920, 1080, 73, true, 5, Weights::Int8);
+  if (cppHD73.overMpsLimit || cppSmall.gb < 16.9 || cppFast.gb < 24.1 ||
+      cppFast33.gb < 33.0 || cppFast73.gb < 42.5 || cppFast73.gb >= 64.0 ||
+      cppHD9.gb < 37.0 || cppHD73.gb >= 96.0 || cppHD73.gb <= cppHD9.gb) {
+    std::printf("FAIL MLX C++ (mps=5) planning allowance (small=%.1f fast=%.1f fast33=%.1f fast73=%.1f hd9=%.1f hd73=%.1f)\n",
+                cppSmall.gb, cppFast.gb, cppFast33.gb, cppFast73.gb, cppHD9.gb, cppHD73.gb);
+    ++failures;
+  }
   // Official CLI measurements (HD sizes as the model sees them).
   covers("HD 97 fp8", true, 1920, 1088, 97, false, 34.1, 4.0);
   covers("HD 145 fp8", true, 1920, 1088, 145, false, 41.3, 4.0);

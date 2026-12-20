@@ -414,8 +414,8 @@ struct Ctx {
 const std::vector<std::string> kExpectedParams = {
     "inputColour", "colourSpace", "process", "status", "showMarker", "precision", "unloadAfterRun", "headroomGB",
     "saveAsDefault", "viewLicence", "acceptLicence", "tokenCaption", "hfToken", "download", "modelDir",
-    "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "chunkSizeMode", "mergeMode", "roiMargin",
-    "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "frameHoldMode", "alphaBlackClip", "alphaWhiteClip", "skipMemoryCheck", "processFirstFrame", "processLastFrame", "setRenderStart", "setRenderEnd",
+    "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "chunkSizeMode", "qualityMode", "mergeMode", "roiMargin",
+    "roiMaskOutside", "roiLimit", "alphaHintStatus", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "frameHoldMode", "alphaBlackClip", "alphaWhiteClip", "skipMemoryCheck", "processFirstFrame", "processLastFrame", "setRenderStart", "setRenderEnd",
     "saveAfterProcess", "saveContent", "saveOutput", "stopSaving", "saveFolder", "chooseSaveFolder", "saveToken", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
     "refreshTick", "roiState", "version"};
@@ -520,10 +520,11 @@ void testColourMigration(Ctx& c) {
                                                  std::to_string(in->getInt("inputColour")));
     CHECK(in->getInt("colourSpace") == 0, "old param reset after the move");
   }
-  // A setup saved with the new param keeps it.
+  // A setup saved with the new param keeps it, and legacy saved comps keep descriptor default roiLimit=true.
   c.host->savedValues = {{"initialized", 1}, {"inputColour", 1}};
   auto in = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
   CHECK(in->getInt("saveAfterProcess") == 0, "a node saved before does not start saving by itself");
+  CHECK(in->getInt("roiLimit") == 1, "legacy saved comp keeps descriptor default roiLimit=1");
   c.host->savedValues.clear();
   CHECK(in->getInt("inputColour") == 1, "saved Bypass stays Bypass");
 }
@@ -768,6 +769,9 @@ void testProcess(Ctx& c) {
   CHECK(in->persistent.empty(), "before Reset: cache hit: " + in->persistent);
   in->setString("creditPort", in->getString("creditPort"));
   CHECK(in->getString("status") == "Not processed", "Reset status: " + in->getString("status"));
+  CHECK(in->getInt("roiLimit") == 0, "Reset restores roiLimit=0 (leave Alpha Hint connected)");
+  CHECK(in->getInt("roiGuide") == 1, "Reset restores roiGuide=1");
+  CHECK(in->getInt("qualityMode") == 0, "Reset restores qualityMode=0 (Fast)");
   const Rendered rr = in->render(5);
   CHECK(rr.status == kOfxStatOK && alphaStats(rr).min == 1.0f, "Reset node passes through with a white matte");
   CHECK(contains(in->persistent, "Not processed"), "Reset frame not processed: " + in->persistent);
@@ -777,10 +781,11 @@ void testRoi(Ctx& c) {
   c.readyConfig();
   Scene sc{1024, 576, 17, AlphaMode::Roi, 0.45};
   auto in = c.node(sc);
-  // CVT port (cvt1.08): Multiply by Input Alpha is on for new nodes; this test checks the raw
-  // matte first, then turns it on itself.
-  CHECK(in->getInt("roiLimit") != 0, "new node: Multiply by Input Alpha is on");
-  in->setBool("roiLimit", false);
+  // New nodes default Hard-Clip Output to Alpha Hint (roiLimit) OFF so users do NOT need
+  // to disconnect Magic Mask / Alpha Hint after processing to get the full AI-refined matte.
+  CHECK(in->getInt("roiLimit") == 0, "new node: Hard-Clip Output to Alpha Hint is off by default");
+  CHECK(contains(in->getString("alphaHintStatus"), "Not connected"),
+        "unconnected Alpha Hint status: " + in->getString("alphaHintStatus"));
   c.readyConfig(in.get());
   in->render(0);
   CHECK(contains(in->persistent, "Not processed"), "alpha matte before Process: " + in->persistent);
@@ -811,8 +816,10 @@ void testRoi(Ctx& c) {
     Scene opaque = sc;
     opaque.alpha = AlphaMode::Opaque;
     auto sub = c.node(opaque);
+    CHECK(sub->getInt("roiLimit") == 0, "Alpha Hint node: roiLimit starts off so hint stays connected");
     sub->connectClip("SubjectMask", sc.source());
-    sub->setBool("roiLimit", true);
+    CHECK(contains(sub->getString("alphaHintStatus"), "Connected"),
+          "connected Alpha Hint status updated via changedClip: " + sub->getString("alphaHintStatus"));
     c.readyConfig(sub.get());
     // cvt1.70: the masks are read in a render of the node; cvt1.71: the picture too, and the job then starts by
     // itself: one press.
@@ -855,6 +862,11 @@ void testRoi(Ctx& c) {
     REQUIRE(js.state == "done", "Subject Mask job " + js.state + " " + js.message);
     CHECK(sub->getString("roiState") == in->getString("roiState"),
           "Subject Mask crop " + sub->getString("roiState") + " = alpha crop " + in->getString("roiState"));
+    // Without disconnecting Alpha Hint and with default roiLimit=false, render outputs the full AI matte!
+    checkMatte(sub->render(8), sc, 8, [&](const float* s, int x, int y) { return inBox(x, y) ? luma(s) : 0.0f; },
+               4e-3f, "Alpha Hint stays connected after Process (unclipped full AI matte)");
+    // Turning Hard-Clip Output to Alpha Hint on matches the clipped viaAlpha render.
+    sub->setBool("roiLimit", true);
     const Rendered viaMask = sub->render(8);
     REQUIRE(viaMask.status == kOfxStatOK && viaMask.rgba.size() == viaAlpha.rgba.size(), "Subject Mask render");
     float worst = 0.0f;
@@ -867,6 +879,10 @@ void testRoi(Ctx& c) {
     std::ofstream(dir + "/drawn") << "1\n";
     CHECK(contains(status("Frames not read"), "0 of " + std::to_string(sc.n)), "no frames drawn: " + sub->getString("status"));
     CHECK(jobFiles(*sub) == jobsNow, "no second job");
+    // Disconnecting SubjectMask reverts Alpha Hint status via changedClip
+    sub->connectClip("SubjectMask", nullptr);
+    CHECK(contains(sub->getString("alphaHintStatus"), "Not connected"),
+          "disconnected Alpha Hint status updated via changedClip: " + sub->getString("alphaHintStatus"));
     unsetenv("LTXAG_TEST_CAPTURE");
     checkClean(*sub);
   }
@@ -1271,9 +1287,12 @@ void testFullGate(Ctx& c) {
 }
 
 bool workerAlive() {
-  const std::string info = readFile(home() + "/.cache/ltx-alphagen/run/worker-mlx.sock.json");
-  const int pid = std::atoi(jsonField(info, "pid").c_str());
-  return pid > 0 && kill(pid, 0) == 0;
+  for (const char* sock : {"worker-mlx-cpp.sock.json", "worker-mlx.sock.json"}) {
+    const std::string info = readFile(home() + "/.cache/ltx-alphagen/run/" + sock);
+    const int pid = std::atoi(jsonField(info, "pid").c_str());
+    if (pid > 0 && kill(pid, 0) == 0) return true;
+  }
+  return false;
 }
 
 void testRealMatte(Ctx& c) {
