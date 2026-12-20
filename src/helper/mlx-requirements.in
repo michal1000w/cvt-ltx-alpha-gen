@@ -1,6 +1,6 @@
 # Runtime dependencies for the pinned xocialize LTX MLX core/pipelines.
 # Those two packages are installed from the source commit in mlx_model_manifest.json.
-mlx==0.32.2
+mlx==0.33.0
 mlx-lm==0.31.3
 mlx-arsenal==0.10.1
 numpy==2.5.1

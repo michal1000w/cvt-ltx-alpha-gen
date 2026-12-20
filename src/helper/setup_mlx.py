@@ -45,7 +45,8 @@ def main() -> int:
         marker = os.path.join(model_dir, "ltxag-mlx.json")
         with open(marker + ".tmp", "w") as f:
             json.dump({"backend": "mlx", "runtime_commit": man["ltx2"]["commit"],
-                       "precision": "mlx-q8", "manifest_version": man["manifest_version"]}, f)
+                       "precision": "mlx-q8", "manifest_version": man["manifest_version"],
+                       "mlx_version": "0.33.0"}, f)
         os.replace(marker + ".tmp", marker)
         if not a.no_write_config:
             write_config({"backend": "mlx", "model_dir": model_dir, "ltx_python": py,
