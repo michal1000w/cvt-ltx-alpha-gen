@@ -1,7 +1,7 @@
 """A/B of Frame Hold (decision 74) on synthetic fast motion with a known matte.
 
   python hold_ab.py WORKER_PY MODEL_DIR EMBEDDINGS OUTDIR [--w 1920 --h 1080 --n 19
-                    --speeds 4,24,64,128 --holds 1,2,4,8 --precision bf16]
+                    --speeds 4,24,64,128 --holds 1,2,4,8 --precision mlx-q8]
 
 A textured, fringed disc circles over a textured background at a set speed (px per frame),
 rendered with a 180-degree shutter (8 sub-samples), so fast motion blurs like real footage; the
@@ -157,7 +157,7 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=19)
     ap.add_argument("--speeds", default="4,24,64,128")
     ap.add_argument("--holds", default="1,2,4,8")
-    ap.add_argument("--precision", default="bf16")
+    ap.add_argument("--precision", default="mlx-q8")
     a = ap.parse_args()
     os.makedirs(a.outdir, exist_ok=True)
     speeds = [float(s) for s in a.speeds.split(",")]

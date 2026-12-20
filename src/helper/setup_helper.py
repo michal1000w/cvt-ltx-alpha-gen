@@ -1,4 +1,9 @@
-"""Setup: install the LTX runtime and the models, then mark the user's setup ready.
+"""Setup entry point: install native MLX, models and the empty-prompt cache.
+
+The current workflow is in setup_mlx.py and mlx_model_manifest.json. Shared
+download, verification and process helpers live here. The historical Torch
+workflow below remains callable as torch_main for explicit comparison setups;
+the plugin's Download button always selects MLX.
 
 Launched detached by the plugin's Download button (Setup tab). Standard library only: it runs
 with the system python3 (3.9 from the Command Line Tools) before any venv
@@ -331,7 +336,8 @@ def install_runtime(man: dict, rt: str, prog: Progress) -> str:
                     t.extract(member, f"{rt}/bin")
         os.unlink(tgz)
         log.info(f"uv {u['version']} installed (sha256 verified)")
-    src = f"{rt}/ltx2"
+    mlx = man.get("backend") == "mlx"
+    src = f"{rt}/{'ltx2-mlx' if mlx else 'ltx2'}"
     c = man["ltx2"]
     marker = f"{src}/.ltxag-commit"
     if not (os.path.exists(marker) and open(marker).read().strip() == c["commit"]):
@@ -354,6 +360,22 @@ def install_runtime(man: dict, rt: str, prog: Progress) -> str:
         with open(marker, "w") as f:
             f.write(c["commit"])
         log.info(f"LTX-2 source {c['commit']} unpacked")
+    if mlx:
+        py = f"{src}/.venv/bin/python"
+        if not os.path.isfile(py):
+            run([uv, "venv", "--managed-python", "--python", man["runtime"]["python"], f"{src}/.venv"],
+                env, "runtime: MLX Python", prog, 0.05, retries=2)
+        run([uv, "pip", "sync", "--python", py, "--require-hashes",
+             os.path.join(HERE, "mlx-requirements.txt")], env, "runtime: pinned MLX packages",
+            prog, 0.06, retries=2)
+        run([uv, "pip", "install", "--python", py, "--no-deps",
+             f"{src}/packages/ltx-core-mlx", f"{src}/packages/ltx-pipelines-mlx"],
+            env, "runtime: LTX MLX pipelines", prog, 0.08, retries=2)
+        run([py, "-I", "-B", "-c", "import mlx.core as mx, PyOpenColorIO, ltx_pipelines_mlx.ic_lora; "
+             "assert mx.metal.is_available(), 'no Metal GPU for MLX'; "
+             "print(mx.__version__, mx.device_info()['device_name'], 'MLX')"],
+            env, "runtime: checking MLX + Metal", prog, 0.09)
+        return py
     # Lightricks' repo has no lockfile; ours pins the exact tested environment (manifest note).
     shutil.copyfile(os.path.join(HERE, c["lockfile"]), f"{src}/uv.lock")
     # uv's own Python at the tested version, never a system one: LTX-2 only asks for >= 3.10, so a
@@ -520,7 +542,7 @@ def write_config(updates: dict) -> None:
     os.replace(tmp, CONFIG)
 
 
-def main() -> int:
+def torch_main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--cache-root", required=True)
@@ -578,6 +600,14 @@ def main() -> int:
         log.error(f"setup failed: {exc}")
         Progress.message("error", f"Setup failed: {exc}", ui)
         return 2
+
+
+def main() -> int:
+    # Keep the legacy routines above for validating/comparing the old runtime.
+    # Download in the shipping plugin always installs native MLX.
+    sys.path.insert(0, HERE)
+    from setup_mlx import main as mlx_main
+    return mlx_main()
 
 
 if __name__ == "__main__":

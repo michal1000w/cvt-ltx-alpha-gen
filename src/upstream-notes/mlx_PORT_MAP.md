@@ -1,7 +1,10 @@
 # LTX-2.5 Alpha Gen on MLX: port map (B1)
 
-**The MLX port is dropped** (user, 2026-10-14; decision 65): on an M5 Ultra PyTorch-MPS matches
-MLX in fp16/bf16 (`worker/CLAUDE.md`). Kept as a reference for how the model works.
+**Historical design notes.** Native MLX was implemented in cvt1.66 (2026-11-21),
+using the pinned xocialize runtime instead of a from-scratch port. See
+`worker/ltxag_worker/mlx_engine.py` and `helper/mlx_model_manifest.json`.
+The estimates and open questions below record the earlier investigation; they
+are not benchmarks of the current implementation.
 
 What our worker actually runs, traced through the LTX-2 source at the pinned commit `9ec55f9`,
 and what a from-scratch MLX port has to rebuild. Written 2026-10-12 from reading the code and

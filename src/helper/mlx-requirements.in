@@ -1,0 +1,11 @@
+# Runtime dependencies for the pinned xocialize LTX MLX core/pipelines.
+# Those two packages are installed from the source commit in mlx_model_manifest.json.
+mlx==0.32.2
+mlx-lm==0.31.3
+mlx-arsenal==0.10.1
+numpy==2.5.1
+safetensors==0.8.0
+huggingface-hub==1.26.0
+pillow==12.0.0
+tqdm==4.67.1
+opencolorio==2.6.0

@@ -50,11 +50,13 @@ def make_frames(w: int, h: int, n: int) -> tuple[np.ndarray, np.ndarray]:
 def main() -> int:
     worker_py, model_dir, emb = sys.argv[1:4]
     w, h, n = (int(v) for v in (sys.argv[4:7] if len(sys.argv) > 6 else (1920, 1080, 60)))
-    precision = sys.argv[7] if len(sys.argv) > 7 else "bf16"
+    precision = sys.argv[7] if len(sys.argv) > 7 else "mlx-q8"
     chunks = sys.argv[8] if len(sys.argv) > 8 else f"0:{n}"
     frames, truth = make_frames(w, h, n)
-    inp = os.path.join(STAGE, f"ltxag_smoke_{os.getpid()}_in.bin")
-    prefix = os.path.join(STAGE, f"ltxag_smoke_{os.getpid()}_out")
+    # The plugin's staging sweep recognizes the PID immediately after ltxag_.
+    # Keep live smoke inputs/results safe when another node or test starts.
+    inp = os.path.join(STAGE, f"ltxag_{os.getpid()}_smoke_in.bin")
+    prefix = os.path.join(STAGE, f"ltxag_{os.getpid()}_smoke_out")
     with open(inp, "wb") as f:
         f.write(transport.HEADER.pack(transport.IN_MAGIC, transport.VERSION, w, h, n, 3))
         frames.astype("<f2").tofile(f)

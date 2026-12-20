@@ -63,6 +63,16 @@ VramNeed estimateVramNeed(bool fp8, int width, int height, int frames, bool resi
   const int f = std::min(std::max(frames, 1), 145);
   n.modelFrames = f + (8 - (f - 1) % 8) % 8;
   const double mpx = double(n.modelW) * double(n.modelH) / 1e6;
+  if (mps == 4) {
+    // Native MLX q8 with the full AV transformer and fp32 VAEs. M3 Ultra:
+    // HD 9f 54.05 GiB peak allocated (56.05 incl. allocator cache); 512x512
+    // 33f 24.26 with per-chunk unloading, 30.88 reserved when kept. Allow
+    // 3 GiB/Mpx-frame plus the retained q8 transformer and allocator, so later
+    // chunks' encode also has room. This is a conservative planning allowance,
+    // not a fit for every Mac. MLX has no MPSGraph INT_MAX tensor restriction.
+    n.gb = std::max(30.0, 22.0 + 3.0 * mpx * n.modelFrames) + kMargin;
+    return n;
+  }
   n.overMpsLimit = mps != 0 && mpx * n.modelFrames > kMpsMaxMpxFrames;
   if (mps >= 2) {  // cvt1.28: one fit for the M5 (bf16) and an M1 on the fp16 copy
     // cvt1.55: the tiled-encode fits (above); the older fits stay as the record of how we got here.

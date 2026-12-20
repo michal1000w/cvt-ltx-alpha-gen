@@ -21,6 +21,17 @@ static void covers(const char* what, bool fp8, int w, int h, int f, bool residen
 }
 
 int main() {
+  // MLX must not inherit MPSGraph's tensor ceiling, nor ignore frame growth.
+  const auto mlxShort = estimateVramNeed(false, 512, 512, 9, true, 4, Weights::Int8);
+  const auto mlxLong = estimateVramNeed(false, 1920, 1080, 145, true, 4, Weights::Int8);
+  const auto mlxHD = estimateVramNeed(false, 1920, 1080, 9, true, 4, Weights::Int8);
+  const auto mlx33 = estimateVramNeed(false, 512, 512, 33, true, 4, Weights::Int8);
+  // Cover measured peaks, with conservative room for ~20 GiB of retained weights.
+  if (mlxLong.overMpsLimit || mlxLong.gb <= mlxShort.gb || mlxShort.gb < 29.34 ||
+      mlxHD.gb < 56.05 + 20.0 || mlx33.gb < 24.26 + 20.0) {
+    std::printf("FAIL MLX planning allowance\n");
+    ++failures;
+  }
   // Official CLI measurements (HD sizes as the model sees them).
   covers("HD 97 fp8", true, 1920, 1088, 97, false, 34.1, 4.0);
   covers("HD 145 fp8", true, 1920, 1088, 145, false, 41.3, 4.0);

@@ -26,7 +26,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$HERE/build"
 DEVBUILD="$HERE/build-dev"
 TESTPY="$HOME/.cvt/ltx-alphagen-testpy"
-PORT_VERSION="cvt1.73"   # the version: Version label, and (as 1.12) the plugin version hosts store
+PORT_VERSION="cvt1.74"   # native MLX inference (rebased on upstream cvt1.73)
 DEV=OFF
 SYSTEST=0
 for a in "$@"; do

@@ -4,6 +4,12 @@
 for DaVinci Resolve and Fusion Studio that makes an alpha matte for a clip with
 Lightricks' LTX-2.5 Alpha Gen model.
 
+**Source version 1.74 uses native MLX on Apple Silicon.** The transformer is the
+distilled 22B model in MLX 8-bit format, with the Alpha Gen adapter and diffusion
+VAE. Setup, text encoding and inference use MLX; PyTorch is not installed by the
+new setup. The published 1.73 installer below predates this change. Build from
+source for the MLX version.
+
 From [Creative Video Tips](https://creativevideotips.com), ported by Chadwick
 from [LTX Alpha Gen OFX for Flame](https://github.com/flamelogik/Flame_LTXAlphaGen_OFX)
 by Jan Klier, maintained by [Logik.tv](https://logik.tv). This is an independent
@@ -31,17 +37,15 @@ These links download the files straight away. You won't find the installer in th
 - **Tested with Resolve Studio and Fusion Studio.** It has not yet been tested in the
   free version of Resolve. Magic Mask is Studio-only, but any roto or garbage matte
   works for [Guided ROI](#choosing-the-subject-guided-roi).
-- **64 GB of RAM or more.** With 128 GB it runs the full model. On a 64 GB Mac it
-  uses a lighter version of the model (16-bit without its sound part) and still runs
-  HD in 73-frame chunks ([Weights](#the-controls)). Tested on an M5 Max with 128 GB and an
-  M1 Max with 64 GB. Macs with less memory haven't been tested: 8-bit weights need
-  about 20-23 GB for 33 HD frames, so they would need a smaller picture or a Guided
-  ROI crop.
+- **Memory depends on resolution and chunk size.** The MLX transformer uses 8-bit
+  weights and keeps both video and audio branches during denoising. Chunk Size
+  Auto uses a conservative MLX memory allowance. The older MPS memory measurements
+  do not describe this backend.
 - **It takes time.** Expect several minutes for a short HD clip on a fast Mac
   ([measured speeds](#size-and-speed)). The GPU stays busy, so playback is slow
   while a job runs.
-- **It needs disk space.** About 80 GB for the models, or about 125 GB on some
-  Macs ([which Macs](#disk-space)).
+- **It needs disk space.** About 43.4 GB for the MLX models, plus the runtime and
+  matte cache. Existing MLX files can be linked instead of copied.
 - **It needs Apple's Command Line Tools,** a free download from Apple
   ([Setup](#setup-download-the-models) covers it). You don't need to install Python:
   Setup brings its own.
@@ -68,7 +72,7 @@ this and follow the window it opens. If it says they are already installed, carr
 xcode-select --install
 ```
 
-If you skip this, Download stops and Status tells you to run it.
+The Command Line Tools also provide the system Python used to start Setup.
 
 The rest happens in the node's **Setup** section.
 
@@ -84,14 +88,21 @@ The rest happens in the node's **Setup** section.
    token (it starts with `hf_`).
 4. Paste it into **Hugging Face Token** and press Return.
 5. Check the **Model Folder** (by default `~/LTX-2.5`). If you already
-   have some of the model files, for example in a ComfyUI folder, set **Existing
+   have the MLX model files, for example in a Hugging Face `hub` folder, set **Existing
    Models** to that folder: matching files are checked and copied instead of
    downloaded. Tick **Link Existing Models** to link to them instead of
-   copying them, which saves up to 73 GB, as long as that folder stays available.
+   copying them, which saves up to 43.4 GB, as long as that folder stays available.
 6. Press **Download**. A window shows the progress. It installs its own Python
    and everything the model needs into the Model Folder, separate from anything
    else on your Mac, then downloads the models and checks every file. Keep every file in the folder,
    including the `.verified` ones.
+
+Setup combines the pinned `mlx-community/ltx-2.5-mlx-q8` component pack and
+`mlx-community/ltx-2.5-mlx-ditq8` distilled transformer, then adds Lightricks'
+Alpha Gen LoRA. A hub folder containing both snapshots can be selected directly.
+The exact revisions and SHA-256 hashes are in `src/helper/mlx_model_manifest.json`.
+Existing Torch setups need to run Setup again; their old model files are left in
+place. MLX mattes and prompt embeddings have separate cache identities.
 
 **About the token:** it is used for this download only and is never stored. The
 field clears as soon as Download starts. Keep it private, because with it someone
@@ -104,20 +115,9 @@ to bring them back.
 
 ### Disk space
 
-Every Mac downloads the same files, about 75 GB. At the end of Setup the plugin
-times the model's core maths in two number formats. If fp16 is at least 1.3x faster
-than bf16 on your Mac, it also makes an fp16 copy of the 42 GB main model and uses
-that, so older chips run faster.
-
-| Mac | Extra copy? | Folder size | Free space to allow |
-|---|---|---|---|
-| M1 family | yes, about 2x faster (measured on an M1 Max) | about 117 GB | about 125 GB |
-| M2 family | yes (folder size measured on an M2 Max) | about 117 GB | about 125 GB |
-| M3, M4 families | not measured yet | about 75 or 117 GB | about 125 GB to be safe |
-| M5 family | no, same speed (measured on an M5 Max) | about 75 GB | about 80 GB |
-
-If the disk fills up during the copy, Setup skips it and the plugin still runs,
-just more slowly.
+Every Mac uses the same approximately 43.4 GB MLX pack. Setup does not create a
+second FP16 transformer. Allow additional space for the Python runtime, downloads
+and matte cache. With Link Existing Models, only missing files need extra space.
 
 ## Using it
 
@@ -251,9 +251,9 @@ edges carry the subject's smooth colour, with their shape coming from the matte.
 
 | Control | What it does |
 |---|---|
-| Chunk Size | **Auto** (default; leave it there), **Half (73)** or **Quarter (33)** frames per model run. Auto picks the longest that fits your Mac's memory: up to 145 frames for small pictures, 73 at HD. Shorter chunks need less memory, but join at more seams. |
+| Chunk Size | **Auto** (default; leave it there), **Half (73)** or **Quarter (33)** frames per model run. Auto picks the longest that fits the MLX memory estimate, up to 145 frames. Shorter chunks need less memory, but join at more seams. |
 | Crop Scale | With an input alpha: **Off** (default), **2x** or **3x**. Scales the crop up for the model and the matte back down, for more edge detail on small or distant subjects ([Guided ROI](#choosing-the-subject-guided-roi)). A crop that would end up bigger than HD is scaled less. Needs Process. |
-| Weights | How the model is held in memory. **Auto** (default; leave it there) uses **16-bit**, the reference quality, when the clip fits your Mac's memory. If it doesn't, Auto uses 16-bit without the model's sound part (about 13 GB less; edges can come out a little harder on motion-blurred or soft pictures), and if that doesn't fit either, **8-bit** (less than half the memory of 16-bit, close to it in quality, but about 40% slower on M1 Macs). Auto decides from your Mac's size, not from what happens to be free, so a shot comes out the same each time. 8-bit mattes are kept apart from 16-bit ones in the cache. |
+| Engine | **MLX / LTX-2.5 distilled 8-bit**. The model pack fixes the weight format. Legacy Weights values in saved compositions are retained for compatibility but do not switch the MLX model. |
 | Merge | How chunks join where they overlap. **Flow Warp** (default) lines up moving edges with optical flow while dissolving, so they slide instead of doubling. **Dissolve** is a plain cross-dissolve; try it if Flow Warp ever smears an edge. |
 | Seams | The frames where the last Process joined two chunks. Check moving edges there with Output on Matte. |
 | Frame Hold | For fast motion (a running leg, a whip pan). **2x** or **4x** repeat each frame so the model sees less motion per step, for sharper edges and a more solid core, but processing takes about 2x or 4x as long. Leave it **Off** for most shots and try 2x on a final shot with fast motion. 4x is rarely worth it. |
@@ -352,32 +352,47 @@ whole shot at once.
 
 ## Size and speed
 
-Two limits decide what a Mac can process in one chunk:
+MLX runs eight denoising steps at the padded source resolution, then decodes the
+matte with the diffusion VAE. Smaller pictures, Guided ROI and shorter chunks
+reduce work. The model limit is 145 frames, including Frame Hold repetitions.
+MLX does not use MPSGraph's previous 170 megapixel-frame tensor limit.
 
-- **Memory.** With the full 16-bit model, about 41 GB however small the clip, and
-  about 44 GB for 33 HD frames, 51 GB for 73. Without the model's sound part about
-  33 GB and 39 GB, and in 8-bit about 23 GB and 35 GB ([Weights](#the-controls)).
-- **Chunk size.** macOS's GPU framework refuses the model's largest arrays above about
-  170 megapixel-frames per chunk, however much memory is free. That makes 73 frames the
-  practical maximum at HD.
+The default is the distilled **22B 8-bit transformer** from `ltx-2.5-mlx-ditq8`;
+the `ltx-2.5-mlx-q8` pack supplies the text encoder and other components. The
+transformer is still 22B parameters: quantization reduces its weight file to
+20.6 GB, and distillation reduces denoising to eight steps. Empty-prompt
+embeddings are cached once. The transformer and fused Alpha Gen adapter are
+reused between chunks, with GPU memory released when the job finishes.
+The decoder uses fused Metal attention and returns float mattes directly.
 
-So work in HD with a Resize, and use the matte as a mask on the full-resolution picture,
-or use Guided ROI. UHD only fits for very short clips, about 17 frames.
+These speed choices preserve the eight-step Alpha Gen recipe, joint audio/video
+denoising, source resolution and diffusion decoder. Four-bit weights, skipped
+steps and approximate attention caches are not enabled without an Alpha Gen
+quality comparison. The quantized pack is pinned; Setup does not silently choose
+a different model when another pack appears online.
 
-| Mac | Job | Time |
-|---|---|---|
-| M5 Max, 128 GB | 30 HD frames in Resolve: 16-bit, 8-bit | about 4, 3.7 min |
-| M5 Max, 128 GB | 176 HD frames in Resolve, 3 chunks | about 31 min |
-| M5 Max, 128 GB | 176 frames with a 512×576 Guided ROI crop in Fusion Studio, 2 chunks | about 4.3 min |
-| M5 Max, 128 GB | 63 HD frames with Frame Hold Off, 2x, 4x | about 9, 17, 35 min |
-| M5 Max, 128 GB | 69 frames with a 512×608 crop in Fusion Studio, Crop Scale Off, 2x | about 1.2, 5.5 min |
-| M1 Max, 64 GB | 32 HD frames (Auto: 16-bit without the sound part) | about 30 min |
-| M1 Max, 64 GB | 81 HD frames in 73-frame chunks, the same | about 86 min per chunk |
-| M1 Max, 64 GB | 32 HD frames in 8-bit | about 43 min |
+The memory estimate is a conservative planning allowance, not a measured fit for
+every Mac. Logs report MLX peak allocation and elapsed time. A speedup over the
+previous PyTorch/MPS worker must be measured on the same clip and hardware;
+changing frameworks alone does not establish it.
 
-On a 64 GB Mac, close other apps before Process. Auto plans on the Mac's size, less
-about 8 GB for Resolve and macOS. If too much else is open, the memory check stops
-and asks you to close apps, instead of letting the Mac swap to disk.
+Local validation on an M3 Ultra with 512 GiB unified memory (MLX 0.32.2,
+synthetic moving-subject clips, cached prompt embeddings):
+
+| Input | Elapsed | Peak MLX allocation + allocator cache |
+| --- | ---: | ---: |
+| 512×512, 33 frames, complete OFX job | 66 s | 30.9 GiB |
+| 1920×1080, 9 frames, worker smoke test | 242 s | 56.0 GiB |
+
+The full-HD matte's mean absolute error against the synthetic reference was
+0.004. Repeated guided chunks with Frame Hold and a reused transformer produced
+byte-identical mattes. These checks establish basic correctness; real footage
+with hair, transparency and motion blur still needs shot-specific review.
+
+On a 64 GB Mac, use Guided ROI or smaller input pictures: the current MLX path's
+full-HD memory allowance exceeds that budget. Auto plans on the Mac's size, less
+about 8 GB for Resolve and macOS. Close other apps before Process; the memory
+check compares the planned job with what is available now.
 
 ## Known limits
 

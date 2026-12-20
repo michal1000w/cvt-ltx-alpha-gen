@@ -60,6 +60,7 @@ constexpr double kMpsMaxMpxFrames = 170.0;
 
 // mps: 0 = CUDA, 1 (or true) = Apple Silicon with the M1 fit, 2 = the M5-and-newer fit,
 // 3 = an M1-class Mac on the fp16 copy (cvt1.28; the same fit as 2).
+// 4 = native MLX q8: conservative allowance, no MPSGraph tensor-size ceiling.
 // CVT port (cvt1.55): with the reference encoded in tiles, the M5-and-newer fit (mps 2, 3) is
 //   16-bit: 26.5 + 0.075 GB * Mpx * frames + 1 GB; HD 33 -> 32.7, HD 73 -> 38.9, HD 81 -> 40.2
 //   8-bit:  13.0 + 0.137 GB * Mpx * frames + 1 GB; HD 33 -> 23.4, HD 73 -> 34.9

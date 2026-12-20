@@ -400,6 +400,7 @@ struct Ctx {
   void readyConfig(Instance* in = nullptr) {
     auto c = readConfig();
     c["models_ready"] = "systest";
+    c["backend"] = "mlx";
     c["ltx_python"] = opt.ltxPython;
     if (!opt.modelDir.empty()) c["model_dir"] = opt.modelDir;
     if (!opt.fp16.empty()) c["transformer_fp16"] = opt.fp16;
@@ -534,6 +535,7 @@ void testGate(Ctx& c) {
   {
     auto cfg = readConfig();
     cfg["models_ready"] = "systest";
+    cfg["backend"] = "mlx";
     cfg["ltx_python"] = c.opt.ltxPython;
     writeConfig(cfg);
   }
@@ -1269,7 +1271,7 @@ void testFullGate(Ctx& c) {
 }
 
 bool workerAlive() {
-  const std::string info = readFile(home() + "/.cache/ltx-alphagen/run/worker.sock.json");
+  const std::string info = readFile(home() + "/.cache/ltx-alphagen/run/worker-mlx.sock.json");
   const int pid = std::atoi(jsonField(info, "pid").c_str());
   return pid > 0 && kill(pid, 0) == 0;
 }
@@ -1286,11 +1288,11 @@ void testRealMatte(Ctx& c) {
   const auto csv = home() + "/.cache/ltx-alphagen/logs/vram_stats.csv";
   Job j = runJob(*in, c.jobTimeout());
   REQUIRE(j.state == "done", "real job " + j.state + " " + j.message);
-  // Decision 68: on a Mac whose Setup made the fp16 copy, the dropdown's bf16 runs as fp16.
   const std::string log = readFile(home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log");
-  const std::string ran = contains(log, "prec=fp16|") ? "fp16" : "bf16";
-  CHECK(ran == (c.opt.fp16 == "1" ? "fp16" : "bf16"),
-        "precision that ran (" + ran + ") matches transformer_fp16=" + c.opt.fp16);
+  const std::string ran = "mlx-q8";
+  CHECK(contains(log, "prec=mlx-q8|"), "production job uses MLX cache identity");
+  CHECK(contains(log, "MLX 0."), "resident worker reports its native MLX runtime");
+  CHECK(!contains(log, "--rebuild-transformer"), "MLX retains loaded models between chunks");
   note("real model: 33 frames 512x512 " + ran + " in " + std::to_string(int(j.seconds)) + " s");
   double inside = 0, outside = 0, err = 0;
   long nin = 0, nout = 0, nall = 0;

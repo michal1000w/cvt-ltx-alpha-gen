@@ -1,9 +1,13 @@
-"""LTX-2.5 Alpha Gen worker (the real one). Runs in the LTX venv.
+"""LTX-2.5 Alpha Gen worker. Native MLX is the default backend.
+
+The MLX engine lives in ltxag_worker/mlx_engine.py. --backend torch retains the
+previous engine for explicit comparisons; the following historical notes describe
+that engine. Normal plugin jobs and Setup run entirely through MLX.
 
 Three modes:
   one-shot (job.py legacy / smoke tests):
       --in F --chunks s:l,... --out-prefix P --model-dir M --embeddings E
-      [--precision bf16|fp16|int8] [--colour Auto|<colour.SOURCES key>] [--colour-tag T] [--ocio-config C]
+      [--precision mlx-q8] [--colour Auto|<colour.SOURCES key>] [--colour-tag T] [--ocio-config C]
       [--hold K | --holds K,K,..]
       stdout lines as in dummy_worker.py: info / progress / chunk_done / done / error
   serve (resident worker, decisions 11/19/33):
@@ -374,7 +378,7 @@ def _trim_after_build(torch, blocks) -> None:  # noqa: ANN001
     blocks.DiffusionStage._ltxag_trim = True
 
 
-class Engine:
+class TorchEngine:
     """The loaded pipeline. One per process; serves any number of jobs."""
 
     def __init__(self, model_dir: str, embeddings: str, precision: str, emit, keep_transformer: bool = True,
@@ -728,9 +732,10 @@ def args_safe(path: str) -> str:
 
 
 def classify(exc: BaseException) -> tuple[str, str]:
-    import torch
-
-    if isinstance(exc, torch.OutOfMemoryError):  # torch's out-of-memory error (MPS too)
+    torch = sys.modules.get("torch")
+    if (torch is not None and isinstance(exc, torch.OutOfMemoryError)) or (
+            isinstance(exc, (RuntimeError, MemoryError)) and
+            any(s in str(exc).lower() for s in ("out of memory", "memory limit", "allocation failed"))):
         return "oom", f"out of GPU memory: {str(exc).splitlines()[0]}"
     if isinstance(exc, FileNotFoundError):
         return "input", str(exc)
@@ -739,6 +744,17 @@ def classify(exc: BaseException) -> tuple[str, str]:
                              "and the matte up after it, or limit the region of interest with an alpha")
     first = str(exc).splitlines()[0] if str(exc) else ""
     return "internal", f"{type(exc).__name__}: {first}"
+
+
+def create_engine(a, emit):
+    # MLX is the production backend. Torch remains an explicit benchmark path;
+    # it is never a fallback when the MLX runtime or model pack is missing.
+    if a.backend == "torch":
+        engine_type = TorchEngine
+    else:
+        from ltxag_worker.mlx_engine import Engine as engine_type
+    return engine_type(a.model_dir, a.embeddings, a.precision, emit,
+                       keep_transformer=not a.rebuild_transformer, frames_on_gpu=a.frames_on_gpu)
 
 
 # --------------------------------------------------------------------------- one-shot mode
@@ -752,8 +768,7 @@ def one_shot(a) -> int:  # noqa: ANN001
     emit("info", f"python={sys.executable} {sys.version.split()[0]} pid={os.getpid()}")
     try:
         conv = colour.Converter(a.colour, a.ocio_config, a.colour_tag)
-        engine = Engine(a.model_dir, a.embeddings, a.precision, emit, keep_transformer=not a.rebuild_transformer,
-                        frames_on_gpu=a.frames_on_gpu)
+        engine = create_engine(a, emit)
         engine.run(a.inp, [tuple(int(v) for v in c.split(":")) for c in a.chunks.split(",")],
                    a.out_prefix, conv, emit, a.seed,
                    [int(k) for k in a.holds.split(",")] if a.holds else [a.hold] * len(a.chunks.split(",")))
@@ -802,10 +817,7 @@ class Server:
                  f"idle_timeout={self.idle:.0f}s flame_pid={self.a.flame_pid}")
         self.write_info("loading")
         try:
-            self.engine = Engine(self.a.model_dir, self.a.embeddings, self.a.precision,
-                                 lambda *p: log.info(" ".join(str(x) for x in p)),
-                                 keep_transformer=not self.a.rebuild_transformer,
-                                 frames_on_gpu=self.a.frames_on_gpu)
+            self.engine = create_engine(self.a, lambda *p: log.info(" ".join(str(x) for x in p)))
         except Exception as exc:  # noqa: BLE001
             kind, msg = classify(exc)
             log.error(f"server failed to load: {kind} {msg}\n{traceback.format_exc()}")
@@ -904,6 +916,14 @@ class Server:
 
 
 def main() -> int:
+    if "--build-mlx-embeddings" in sys.argv:
+        bp = argparse.ArgumentParser()
+        bp.add_argument("--build-mlx-embeddings", required=True)
+        bp.add_argument("--model-dir", required=True)
+        b = bp.parse_args()
+        from ltxag_worker.mlx_engine import build_embeddings as mlx_embeddings
+        mlx_embeddings(b.model_dir, b.build_mlx_embeddings)
+        return 0
     if "--fp16-probe" in sys.argv:  # decision 68: Setup asks whether fp16 is faster here
         import torch
 
@@ -934,8 +954,10 @@ def main() -> int:
     ap.add_argument("--out-prefix", default=None)
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--embeddings", required=True)
-    ap.add_argument("--precision", default="bf16",  # cvt1.53: int8; cvt1.56: -video
-                    choices=["bf16", "fp16", "int8", "bf16-video", "fp16-video"])
+    ap.add_argument("--backend", default="mlx", choices=["mlx", "torch"],
+                    help="MLX production backend; torch is for explicit comparison runs")
+    ap.add_argument("--precision", default="mlx-q8",
+                    choices=["mlx-q8", "bf16", "fp16", "int8", "bf16-video", "fp16-video"])
     ap.add_argument("--colour", default="Bypass", choices=[colour.AUTO] + list(colour.SOURCES))
     ap.add_argument("--colour-tag", default="", help="with --colour Auto: the colourspace the frames are in")
     ap.add_argument("--ocio-config", default="")

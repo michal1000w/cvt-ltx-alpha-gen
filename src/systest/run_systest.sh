@@ -8,11 +8,12 @@
 # The real user config (~/.config/ltx-alphagen/config.conf) supplies ltx_python and model_dir,
 # and its cache root the prompt embedding; nothing of the real setup is written to.
 set -uo pipefail
-TIER= BUNDLE= HOSTBIN= WORK= JOB_PYTHON= ONLY= TIMEOUT=
+TIER= BUNDLE= HOSTBIN= WORK= JOB_PYTHON= ONLY= TIMEOUT= LTX_PYTHON= MODEL_DIR= EMBEDDINGS=
 while [ $# -gt 1 ]; do
   case $1 in
     --tier) TIER=$2 ;; --bundle) BUNDLE=$2 ;; --host) HOSTBIN=$2 ;; --work) WORK=$2 ;;
     --job-python) JOB_PYTHON=$2 ;; --only) ONLY=$2 ;; --job-timeout) TIMEOUT=$2 ;;
+    --ltx-python) LTX_PYTHON=$2 ;; --model-dir) MODEL_DIR=$2 ;; --embeddings) EMBEDDINGS=$2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -22,11 +23,12 @@ done
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REAL_CONFIG="$HOME/.config/ltx-alphagen/config.conf"
 conf() { sed -n "s/^$1=//p" "$REAL_CONFIG" 2>/dev/null | tail -1; }
-LTX_PYTHON=$(conf ltx_python)
-MODEL_DIR=$(conf model_dir); MODEL_DIR=${MODEL_DIR%/}
+LTX_PYTHON=${LTX_PYTHON:-$(conf ltx_python)}
+MODEL_DIR=${MODEL_DIR:-$(conf model_dir)}; MODEL_DIR=${MODEL_DIR%/}
 FP16=$(conf transformer_fp16)  # decision 68: the full tier then runs the fp16 path
 REAL_CACHE=$(conf cache_dir); REAL_CACHE=${REAL_CACHE:-$HOME/.cache/ltx-alphagen/mattes}
-if [ "$TIER" = full ] && { [ ! -x "$LTX_PYTHON" ] || [ ! -d "$MODEL_DIR" ] || [ ! -f "$REAL_CACHE/prompt-empty.safetensors" ]; }; then
+EMBEDDINGS=${EMBEDDINGS:-$REAL_CACHE/prompt-empty-mlx.safetensors}
+if [ "$TIER" = full ] && { [ ! -x "$LTX_PYTHON" ] || [ ! -d "$MODEL_DIR" ] || [ ! -f "$EMBEDDINGS" ]; }; then
   echo "full tier: needs a completed Setup for this user (ltx_python, model_dir and the prompt cache in $REAL_CONFIG)" >&2
   exit 2
 fi
@@ -44,8 +46,8 @@ rm -rf "$TESTHOME" "$UI" "$OUT"
 mkdir -p "$TESTHOME/.cache/ltx-alphagen/mattes" "$UI" "$OUT"
 # CVT port (cvt1.10): no dialogs on the user's screen from simulated failures (oslayer.message).
 touch "$TESTHOME/.ltxag-no-dialogs"
-[ -f "$REAL_CACHE/prompt-empty.safetensors" ] &&
-  ln -s "$REAL_CACHE/prompt-empty.safetensors" "$TESTHOME/.cache/ltx-alphagen/mattes/prompt-empty.safetensors"
+[ -f "$EMBEDDINGS" ] &&
+  ln -s "$EMBEDDINGS" "$TESTHOME/.cache/ltx-alphagen/mattes/prompt-empty-mlx.safetensors"
 
 # Fake progress/message windows (systest/fake_ui.py).
 if [ "$(uname)" = Darwin ]; then

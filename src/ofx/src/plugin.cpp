@@ -78,7 +78,7 @@ constexpr const char* kPluginId = "com.creativevideotips.ltx.alphagen";
 constexpr const char* kPluginLabel = "LTX Alpha Gen";
 constexpr const char* kPluginGroup = "Creative Video Tips";  // cvt1.36: was CVT; the panel's category
 // Part of every cache key: which worker/model produced a matte (dummy and real never mix).
-constexpr const char* kModelVersion = "ltx2.5-alphagen0.9-recipe1";
+constexpr const char* kModelVersion = "ltx2.5-alphagen0.9-mlx-q8-8ebae0a-recipe1";
 constexpr const char* kDummyVersion = "dummy-0.3";
 
 // Decision 34(a): bf16 is the built-in default only if a full HD chunk fits (vram_estimate.h).
@@ -361,7 +361,8 @@ SetupState setupState() {
   // Ready = the setup helper finished (models verified, prompt cache built) AND the runtime exists.
   struct stat st {};
   s.modelsReady = cfg.count("models_ready") > 0 && cfg.count("ltx_python") > 0 &&
-                  stat(cfg.at("ltx_python").c_str(), &st) == 0;
+                  stat(cfg.at("ltx_python").c_str(), &st) == 0 &&
+                  cfg.count("backend") && cfg.at("backend") == "mlx";
   return s;
 }
 
@@ -2258,7 +2259,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     precision_->getValue(prec);
     // cvt1.53: 8-bit has its own entries; Auto and 16-bit keep the 16-bit key (so caches carry over).
     std::string sig = std::string("v1|cs=") + colourKey() + "|prec=" +
-                      (weightsMode() == kWeights8 ? std::string("int8") : effectivePrecision(prec)) +
+                      (!useDummy() ? std::string("mlx-q8") :
+                       weightsMode() == kWeights8 ? std::string("int8") : effectivePrecision(prec)) +
                       "|model=" + (useDummy() ? kDummyVersion : kModelVersion);
     // Decisions 74/75; Off = the old key. Auto: one key part per threshold version.
     const int hold = frameHold();
@@ -2371,7 +2373,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
   }
 
-  std::string workerSocket() { return homeDir() + "/.cache/ltx-alphagen/run/worker.sock"; }
+  std::string workerSocket() { return homeDir() + "/.cache/ltx-alphagen/run/worker-mlx.sock"; }
+
+  int executionMemoryFit(int prec) { return useDummy() ? memoryFit(prec) : 4; }
 
   // Decisions 12/34(c)/56: never silently downgrade. Size-aware estimate from the measurements
   // (vram_estimate.h). A live resident worker's memory counts as available whatever its
@@ -2413,7 +2417,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     for (int s = 0; s < kChunkSizes; ++s) {
       const VramNeed n =
           estimateVramNeed(fp8, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold), resident,
-                           memoryFit(fp8 ? 1 : 0), wts);
+                           executionMemoryFit(fp8 ? 1 : 0), wts);
       LOGI("chunk size auto: %s %d frames/chunk needs %.1f GB, plan %.1f GB%s", weightsLabel(wts),
            kSizeLen[s], n.gb, available,
            n.overMpsLimit ? "; over the Apple Silicon size limit" : "");
@@ -2433,7 +2437,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const int last = mode > 0 ? first : kChunkSizes - 1;
     for (int s = first; s <= last; ++s) {
       const VramNeed n = estimateVramNeed(false, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold),
-                                          resident, memoryFit(0), wts);
+                                          resident, executionMemoryFit(0), wts);
       if (!n.overMpsLimit && n.gb <= available) return true;
     }
     return false;
@@ -2448,6 +2452,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // cvt1.53: the precision the worker runs: int8 for 8-bit weights (on the bf16 file), else bf16
   // (or Setup's fp16 copy). cvt1.56: "-video" for 16-bit without the audio branch (Auto's middle step).
   std::string jobPrecision(int prec) {
+    if (!useDummy()) return "mlx-q8";
     if (jobWeights_ == Weights::Int8) return "int8";
     return effectivePrecision(prec) + (jobWeights_ == Weights::VideoOnly16 ? "-video" : "");
   }
@@ -2464,7 +2469,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     headroom_->getValue(head);
     unload_->getValue(unload);
     simNeed_->getValue(simNeed);
-    const VramNeed est = estimateVramNeed(prec == 1, w, h, modelFrames, !unload, memoryFit(prec), jobWeights_);
+    const VramNeed est = estimateVramNeed(prec == 1, w, h, modelFrames, !unload, executionMemoryFit(prec), jobWeights_);
     const double need = simNeed > 0.0 ? simNeed : est.gb;
     const VramInfo v = queryVram();
     unsigned workerPid = 0;
@@ -2567,8 +2572,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       struct stat st {};
       if (ltxPython.empty() || stat(ltxPython.c_str(), &st) != 0)
         return error("The LTX runtime is not installed (no ltx_python in " + userConfigPath() + ").");
-      if (stat((modelDir + "/diffusion_models").c_str(), &st) != 0)
-        return error("No models found in the Model Folder: " + modelDir);
+      if (stat((modelDir + "/ltxag-mlx.json").c_str(), &st) != 0 ||
+          stat((modelDir + "/transformer-distilled.safetensors").c_str(), &st) != 0)
+        return error("MLX models are not ready in the Model Folder: " + modelDir + ". Run Setup / Download.");
     }
     int first = 0, last = -1;
     // cvt1.35: Resolve doesn't pass on the render range (the yellow bars), which Fusion Studio does, so the node has
@@ -2668,7 +2674,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool unload = true;
     double head = 0.0;
     precision_->getValue(prec);
-    if (kMps && prec == 1)  // decision 34: no silent downgrade
+    if (useDummy() && kMps && prec == 1)  // legacy precision test
       return error("fp8 is not available on Apple Silicon (MPS has no fp8 type): set Precision to bf16.");
     unload_->getValue(unload);
     headroom_->getValue(head);
@@ -2683,7 +2689,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // else 16-bit without the audio branch, else 8-bit (always video-only).
     const int wmode = weightsMode();
     jobWeights_ = Weights::Full16;
-    if (kMps && wmode == kWeights8) {
+    if (!useDummy() || (kMps && wmode == kWeights8)) {
       jobWeights_ = Weights::Int8;
     } else if (kMps && wmode == kWeightsAuto) {
       for (Weights w : {Weights::Full16, Weights::VideoOnly16, Weights::Int8}) {
@@ -2918,7 +2924,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     js << ",\"colour\":" << jsonStr(kColourModeNames[colourMode()]) << ",\"colour_tag\":" << jsonStr(deliveredCs);
     if (!useDummy()) {
       js << ",\"worker_python\":" << jsonStr(ltxPython) << ",\"worker_args\":[\"--model-dir\","
-         << jsonStr(modelDir) << ",\"--embeddings\"," << jsonStr(root + "/prompt-empty.safetensors")
+         << jsonStr(modelDir) << ",\"--embeddings\"," << jsonStr(root + "/prompt-empty-mlx.safetensors")
          << "],\"worker_socket\":" << jsonStr(workerSocket()) << ",\"model_dir\":" << jsonStr(modelDir)
          << ",\"unload\":" << (unload ? "true" : "false") << ",\"ocio_config\":\"\",\"seed\":1234";
     }
@@ -3737,10 +3743,16 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // --- Chunking (4 rows; decisions 61, 62) ---
     // CVT port (cvt1.05): with Frame Hold, the advanced quality/speed settings, folded.
     auto* gChunk = group("grpChunk", "Speed and Quality", main, false);
+    auto* engine = labelled(desc.defineStringParam("inferenceEngine"), "Engine",
+                           "Native MLX on Apple Silicon. Distilled 8-bit LTX-2.5 with the Alpha Gen adapter.");
+    engine->setStringType(OFX::eStringTypeLabel);
+    engine->setDefault("MLX / LTX-2.5 distilled 8-bit");
+    engine->setEnabled(false);
+    still(engine);
+    place(*engine, gChunk);
     auto* csize = labelled(desc.defineChoiceParam(kPChunkSize), "Chunk Size",
                            "Frames per model run. Auto: the longest that fits this Mac's memory and the "
-                           "Mac's size limit: up to 145 frames for small pictures (a Guided ROI "
-                           "crop, 720p), 73 at HD. Smaller chunks need less memory but have more seams, "
+                           "model's limit of 145 frames. Smaller chunks need less memory but have more seams, "
                            "and the model may pick a different main object in each chunk.");
     for (const char* c : kChunkSizeNames) csize->appendOption(c);
     csize->setDefault(0);
@@ -3759,6 +3771,9 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     weights->setDefault(kWeightsAuto);
     weights->setEvaluateOnChange(false);
     if (!kMps) weights->setIsSecret(true);
+#if !LTXAG_DEV_BUILD
+    weights->setIsSecret(true);  // saved legacy values remain readable; MLX always uses the q8 pack
+#endif
     still(weights);
     place(*weights, gChunk);
     // cvt1.65: scale the input-alpha crop up for the model, for small or distant subjects.
@@ -3975,24 +3990,23 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
 
     // --- Models (5 rows, per user) ---
     auto* dir = labelled(desc.defineStringParam(kPModelDir), "Model Folder",
-                         "Where the models and the LTX runtime are installed (about 80 GB, or about "
-                         "125 GB on M1 and M2 Macs, where Setup adds a faster copy of the main "
-                         "model).");
+                         "Where the MLX runtime and models are installed: about 43.4 GB of models, "
+                         "plus the runtime and matte cache.");
     dir->setStringType(OFX::eStringTypeSingleLine);
     dir->setDefault(homeDir() + "/LTX-2.5");  // cvt1.46: one folder for every LTX-2.5 plugin
     perUser(dir);
     place(*dir, gModels);
     place(*button(kPChooseModel, "Choose Model Folder", "Pick the folder in Finder."), gModels);
     auto* ex = labelled(desc.defineStringParam(kPExistingDir), "Existing Models",
-                        "Optional: a folder that may already contain the model files (e.g. a ComfyUI "
-                        "models folder). Matching files are verified and copied instead of downloaded.");
+                        "Optional: an MLX model folder or Hugging Face hub containing the LTX-2.5 "
+                        "q8 component pack and ditq8 transformer. Files are verified before reuse.");
     ex->setStringType(OFX::eStringTypeSingleLine);
     ex->setDefault("");
     perUser(ex);
     place(*ex, gModels);
     place(*button(kPChooseExisting, "Choose Existing Models", "Pick the folder in Finder."), gModels);
     auto* linkExisting = labelled(desc.defineBooleanParam(kPLinkExisting), "Link Existing Models",
-                                  "Link to the files in Existing Models instead of copying them: saves up to 73 GB, but that "
+                                  "Link to the files in Existing Models instead of copying them: saves up to 43.4 GB, but that "
                                   "folder must stay where it is and stay available. Off: they are copied into the Model Folder.");
     linkExisting->setDefault(false);
     perUser(linkExisting);

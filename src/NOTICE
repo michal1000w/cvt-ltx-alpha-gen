@@ -12,6 +12,11 @@ Third-party code keeps its own licence:
 The LTX model code and weights are not part of this repository; they are downloaded by each user
 under the LTX-2.x Community License.
 
+The native MLX runtime is downloaded separately from xocialize/ltx-2-mlx (a fork of
+dgrauet/ltx-2-mlx), pinned by helper/mlx_model_manifest.json. Its source retains
+the licences distributed with that runtime. The converted MLX model weights retain
+the Lightricks model licence. No runtime source or model weights are bundled here.
+
 DaVinci Resolve and Fusion Studio port (Apple Silicon): Chadwick, Creative Video Tips
 (creativevideotips.com), 2026, under the same Mozilla Public License 2.0. The changes from the
 Flame version are listed in CVT_PORT.md.

@@ -231,7 +231,8 @@ class Tracker:
             return self._fraction(), " · ".join(parts)
 
 
-TIMING_PATH = os.path.expanduser("~/.config/ltx-alphagen/timing.json")
+# MLX has its own timings: old MPS rates would give misleading first-job ETAs.
+TIMING_PATH = os.path.expanduser("~/.config/ltx-alphagen/timing-mlx.json")
 
 
 def load_timing() -> dict:
@@ -270,7 +271,7 @@ def record_vram(m: dict, line: str, state: str) -> None:
     try:
         fields = line.split()
         min_free, peak_alloc, peak_res, res_start = (float(v) for v in fields[1:5])
-        torch_version = fields[5] if len(fields) > 5 else ""
+        runtime_version = fields[5] if len(fields) > 5 else ""
     except ValueError:
         log.warn(f"bad vram line: {line}")
         return
@@ -278,9 +279,9 @@ def record_vram(m: dict, line: str, state: str) -> None:
     used = pool - min_free if pool else float("nan")
     log.info(f"vram: estimated {est.get('estimate_gb', '?')} GB, used {used:.1f} GB (preflight free "
              f"{est.get('free_gb', '?')} + resident {est.get('resident_gb', '?')} - lowest free {min_free:.1f}); "
-             f"torch peak allocated {peak_alloc:.1f}, peak reserved {peak_res:.1f}, held at start {res_start:.1f}; "
+             f"GPU peak allocated {peak_alloc:.1f}, peak reserved {peak_res:.1f}, held at start {res_start:.1f}; "
              f"warned={est.get('warned', False)} state={state}; {est.get('gpu', '?')} {est.get('total_gb', '?')} GB, "
-             f"driver {est.get('driver', '?')}, torch {torch_version or '?'}")
+             f"driver {est.get('driver', '?')}, runtime {runtime_version or '?'}")
     if not est:
         return  # no preflight numbers (smoke tools, dummy): nothing to compare in the CSV
     path = os.path.join(os.path.dirname(log_path()), "vram_stats.csv")
@@ -289,7 +290,7 @@ def record_vram(m: dict, line: str, state: str) -> None:
            "model_w": est.get("model_w"), "model_h": est.get("model_h"), "model_frames": est.get("model_frames"),
            "chunks": len(m.get("chunks", [])), "resident": int(not m.get("unload", True)),
            "gpu": est.get("gpu"), "total_gb": est.get("total_gb"), "driver": est.get("driver"),
-           "torch": torch_version,
+           "torch": runtime_version,  # keep the existing CSV column schema
            "estimate_gb": est.get("estimate_gb"), "free_gb": est.get("free_gb"),
            "resident_gb": est.get("resident_gb"), "reserve_gb": est.get("reserve_gb"),
            "used_gb": round(used, 2), "lowest_free_gb": min_free, "torch_peak_alloc_gb": peak_alloc,
@@ -437,7 +438,10 @@ class ResidentChannel:
             cmd = [m["worker_python"], "-I", "-B", m["worker"], "--serve", self.sock_path,
                    "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
                    *m.get("worker_args", [])]
-            if self.request.get("unload", True):
+            # MLX keeps the quantized transformer and fused adapter for
+            # all chunks in a job. "unload" still exits the server afterwards;
+            # it must not make every chunk reload the same model from disk.
+            if self.request.get("unload", True) and m["precision"] != "mlx-q8":
                 cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
             out = open(os.path.join(os.path.dirname(self.sock_path), "worker.out"), "w")
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,

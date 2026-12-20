@@ -15,8 +15,9 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   installer (`packaging/`) and the Flame Python hook (`flame_hook/`, its test).
   CMake stops on anything but macOS. The CUDA branches inside the Python
   worker and Setup are left as they are: they never run on a Mac.
-- Precision is hidden: MPS has no fp8, so bf16 (or Setup's fp16 copy) is the
-  only choice.
+- Since cvt1.66 the shipping backend is native MLX with the distilled 22B
+  transformer quantized to 8 bits. Earlier MPS precision notes below describe
+  the historical implementation, retained for explicit comparison runs.
 
 ## For Resolve
 
@@ -481,3 +482,22 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   last frame read (1005), 1.73 kept 1008 and the range 1001-1009, one and three seconds after the render.
   In Resolve (2026-12-12, node in the viewer, playhead 1066, range 1001-1096): the 1.72 script left the playhead on
   1035 after reading 1030-1035; 1.73 kept 1066 and the range, also after the next GetCurrentVideoItem.
+- cvt1.74: native MLX inference and setup on Apple Silicon (rebased onto upstream cvt1.73). Uses the pinned xocialize
+  LTX port (8ebae0a7), the mlx-community 2.5 ditq8 distilled transformer, q8 text
+  encoder/components and the Alpha Gen 0.9 adapter. Setup verifies 43.4 GB of model
+  files, can link existing Hugging Face snapshots, installs a hashed MLX runtime
+  without PyTorch, and builds the empty-prompt cache once. The eight-step recipe
+  keeps both audio/video denoising branches, the fp32 reference encode and diffusion
+  decoder. RGB and optional alpha guides remain in memory; mattes retain floating
+  point edges, exact frame count, padding/cropping and Frame Hold alignment.
+  Models and the fused adapter are reused between chunks; the default still frees
+  the worker at job completion. New MLX cache keys, prompt cache and worker socket
+  prevent mixing with old MPS results; timing-mlx.json keeps the new speed estimates
+  separate too. Engine identifies the model in the node;
+  old Weights values remain loadable but do not alter MLX. Memory planning uses
+  an explicit MLX allowance, including retained models, without MPSGraph's tensor
+  ceiling. Each chunk logs encode, denoise, decode timing and MLX memory use.
+  Validation includes native model inference, OFX job completion/cancellation,
+  guide/hold alignment and byte-identical results across repeated guided chunks.
+  Lower-bit models, step skipping and approximate caches are not assumed to retain
+  matte quality; no MPS speedup is claimed without a matched comparison.

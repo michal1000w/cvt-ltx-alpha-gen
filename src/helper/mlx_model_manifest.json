@@ -1,0 +1,174 @@
+{
+  "manifest_version": 1,
+  "backend": "mlx",
+  "note": "Native MLX Alpha Gen. MLX pack revisions match the xocialize conversion format; large-file SHA-256 values are their Hugging Face LFS blob OIDs. Setup verifies all files before marking ready.",
+  "uv": {
+    "version": "0.12.18",
+    "note": "one entry per sys.platform; sizes and SHA-256 from the release assets' .sha256 files",
+    "linux": {
+      "url": "https://github.com/astral-sh/uv/releases/download/0.12.18/uv-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 19798687,
+      "sha256": "89eadd7c76fc063887959510d5ba0ab1264dfd5f1143b925ddb73021a40acf16"
+    },
+    "darwin": {
+      "url": "https://github.com/astral-sh/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz",
+      "size": 16963768,
+      "sha256": "cf40e0c6a202190ccd9e0406dcfdd5b2d6668a9a5c779b17948963df32aafe5b"
+    }
+  },
+  "ltx2": {
+    "commit": "8ebae0a7cb08312fbf884790b91b4d155e714cdc",
+    "url": "https://github.com/xocialize/ltx-2-mlx/archive/8ebae0a7cb08312fbf884790b91b4d155e714cdc.tar.gz"
+  },
+  "runtime": {
+    "backend": "mlx",
+    "python": "3.12.13",
+    "uv_cache_bytes_darwin": 800000000
+  },
+  "files": [
+    {
+      "key": "config.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "config.json",
+      "size": 1039,
+      "sha256": "8a2b961cd343473ad73915dbca041a1257aca86807e36c4922dec97337333568",
+      "hf_path": "config.json"
+    },
+    {
+      "key": "embedded_config.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "embedded_config.json",
+      "size": 2529,
+      "sha256": "a59ff335d763109068ace8475d41038ef6d4d7841307dd25e9bb1dbe0d5b0757",
+      "hf_path": "embedded_config.json"
+    },
+    {
+      "key": "connector.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "connector.safetensors",
+      "size": 6344495770,
+      "sha256": "028792ba757f509fef60b364a72976a86990930f29757f616a29149150476243",
+      "hf_path": "connector.safetensors"
+    },
+    {
+      "key": "vae_encoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_encoder.safetensors",
+      "size": 637885335,
+      "sha256": "101970a6cdc83345fa591027d0e5106ae53a1b291220f76640b58c2177e407a5",
+      "hf_path": "vae_encoder.safetensors"
+    },
+    {
+      "key": "vae_diffusion_decoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_diffusion_decoder.safetensors",
+      "size": 834318910,
+      "sha256": "fd375f506e806d15bfc965b604204e976a1f698effd164cf4b608e76551a5362",
+      "hf_path": "vae_diffusion_decoder.safetensors"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/chat_template.jinja",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/chat_template.jinja",
+      "size": 18683,
+      "sha256": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+      "hf_path": "gemma4-12b-ltx-v1/chat_template.jinja"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/config.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/config.json",
+      "size": 5360,
+      "sha256": "79ae6463a26ef26b9c2b6387c196467db791e1d95a4507ef2fc86ced557795e9",
+      "hf_path": "gemma4-12b-ltx-v1/config.json"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/generation_config.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/generation_config.json",
+      "size": 255,
+      "sha256": "c70f87dc2995fc43406c0bcfb41b69c6d31c2d0c033fa09e536ffabc091ae24c",
+      "hf_path": "gemma4-12b-ltx-v1/generation_config.json"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/model-00001-of-00003.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/model-00001-of-00003.safetensors",
+      "size": 5322643035,
+      "sha256": "8df4b6af847f62d8766600b8f30997dc977cd3f89967e7661f5a706c04c19435",
+      "hf_path": "gemma4-12b-ltx-v1/model-00001-of-00003.safetensors"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/model-00002-of-00003.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/model-00002-of-00003.safetensors",
+      "size": 5315094838,
+      "sha256": "44c3d0b2309a0182c78f9cdb9f7077f6ce019b41cb6e6fae4afe2f72397e14c1",
+      "hf_path": "gemma4-12b-ltx-v1/model-00002-of-00003.safetensors"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/model-00003-of-00003.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/model-00003-of-00003.safetensors",
+      "size": 2958432413,
+      "sha256": "05a72ace62325e5947b012160e8c401dc8881b2755d2fe52348541942c038178",
+      "hf_path": "gemma4-12b-ltx-v1/model-00003-of-00003.safetensors"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/model.safetensors.index.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/model.safetensors.index.json",
+      "size": 133795,
+      "sha256": "37b6949a577fc3d17ae238c42c272027f31db800633a223d3bfa06bcb7dfdd2a",
+      "hf_path": "gemma4-12b-ltx-v1/model.safetensors.index.json"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/tokenizer.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/tokenizer.json",
+      "size": 32169626,
+      "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+      "hf_path": "gemma4-12b-ltx-v1/tokenizer.json"
+    },
+    {
+      "key": "gemma4-12b-ltx-v1/tokenizer_config.json",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "gemma4-12b-ltx-v1/tokenizer_config.json",
+      "size": 3736,
+      "sha256": "794a39f8330ce05020774c70c091225bc5f031b9cacf41fc20e52eb54b4b52d8",
+      "hf_path": "gemma4-12b-ltx-v1/tokenizer_config.json"
+    },
+    {
+      "key": "transformer-distilled.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-ditq8",
+      "revision": "5724211c8d1600f15062c9c9667440325f252220",
+      "path": "transformer-distilled.safetensors",
+      "size": 20595218444,
+      "sha256": "3ec5ee0bdf03c00bcbd28e3770994267b028054991e015d1875a8e74cc0aea80",
+      "hf_path": "transformer-distilled.safetensors"
+    },
+    {
+      "key": "lora",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Alpha-Gen",
+      "revision": "6184df14b1b560bf9b6447d3ee126bd7e4a88513",
+      "path": "loras/ltx-2.5-22b-ic-lora-alpha-gen-0.9.safetensors",
+      "size": 1308787472,
+      "sha256": "d9e143f979e0756f0c83d772e6a8890f4c6b933db1f7d93fc06e25c179f3fd36",
+      "hf_path": "ltx-2.5-22b-ic-lora-alpha-gen-0.9.safetensors"
+    }
+  ]
+}

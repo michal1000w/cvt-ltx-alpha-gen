@@ -1,5 +1,10 @@
 # System test
 
+The cvt1.66 full tier runs the native MLX worker. To validate an isolated setup,
+pass `--ltx-python`, `--model-dir`, and `--embeddings` to `run_systest.sh`;
+the embedding file is `prompt-empty-mlx.safetensors`. These override the user's
+configured paths without changing that configuration.
+
 An end-to-end test of the plugin bundle, run before every release is promoted. A small OFX host
 (`host/`) loads the bundle the way Flame does and drives it through the same actions a user
 triggers: create a node, press Process, wait for the job, render frames, press Cancel. The real
