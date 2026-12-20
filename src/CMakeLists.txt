@@ -197,3 +197,11 @@ target_link_libraries(test_load_bundle PRIVATE dl)
 add_dependencies(test_load_bundle ${BUNDLE_NAME})
 add_test(NAME load_bundle
   COMMAND test_load_bundle ${BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR}/${BUNDLE_NAME}.ofx)
+
+# Native C++20 MLX 0.33.0 inference engine (built cleanly isolated from C++14 OpenFX Support).
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/engine/CMakeLists.txt")
+  add_subdirectory(engine)
+  if(TARGET ltxag_engine)
+    add_dependencies(ltxag_systest ltxag_engine)
+  endif()
+endif()
