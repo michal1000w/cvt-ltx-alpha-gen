@@ -282,11 +282,17 @@ inline void displaySrgbToColorSpace(float r, float g, float b, int cs, float& or
   }
 }
 
-inline int autoDetectInputColorSpace(bool is_fusion_page, float max_val, float p50, float p95) {
-  if (!std::isfinite(max_val) || !std::isfinite(p50) || !std::isfinite(p95)) return kCsSrgbDisplay;
+// Conservative Auto-Detection of Scene-Linear vs Display sRGB (requires 32-bit float depth):
+//   - Any finite value > 1.18 -> kCsRec709Linear.
+//   - On Fusion float32, scene-linear clips concentrate midtones in 0.015..0.24 with peak >= 0.90, p95 > 0.32, ratio > 2.0.
+inline int autoDetectInputColorSpace(
+    bool is_fusion_page, float max_val, float p50, float p95, bool is_float_depth = true) {
+  if (!is_float_depth || !std::isfinite(max_val) || !std::isfinite(p50) || !std::isfinite(p95)) {
+    return kCsSrgbDisplay;
+  }
   if (max_val > 1.18f && max_val < 10000.0f) return kCsRec709Linear;
-  if (is_fusion_page && p50 > 0.015f && p50 < 0.25f && p95 > 0.35f &&
-      (p95 / std::max(0.02f, p50)) > 2.4f) {
+  if (is_fusion_page && max_val >= 0.90f && p50 > 0.015f && p50 < 0.24f && p95 > 0.32f &&
+      (p95 / std::max(0.02f, p50)) > 2.0f) {
     return kCsRec709Linear;
   }
   return kCsSrgbDisplay;

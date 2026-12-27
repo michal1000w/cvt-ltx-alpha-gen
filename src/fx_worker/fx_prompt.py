@@ -22,9 +22,9 @@ from typing import Callable
 
 import numpy as np
 
-from fx_enhance_cli import deterministic_expand
+from fx_enhance_cli import detect_edit_intent, deterministic_expand
 
-PROMPT_CACHE_SCHEMA_VER = "ltxfx-prompt-v3"
+PROMPT_CACHE_SCHEMA_VER = "ltxfx-prompt-v4"
 FX_UNCOND_FILENAME = "emb_fx_uncond_v1.safetensors"
 FX_UNCOND_PROMPT = (
     "unaltered calm scene, empty blank sky, missing subject, no visual effects, "
@@ -406,6 +406,7 @@ def resolve_fx_prompt_embedding(
     sock_path: Path,
     is_cancelled: Callable[[], bool],
     emit_info: Callable[[str], None] | None = None,
+    full_synth_in_mask: bool = False,
 ) -> tuple[str, Path, bool]:
     """Two-level SHA-256 prompt enhancement & Gemma-4 embedding resolver.
 
@@ -414,6 +415,7 @@ def resolve_fx_prompt_embedding(
     norm_raw = sanitize_prompt_text(raw_prompt, MAX_RAW_PROMPT_BYTES)
     if not norm_raw:
         raise ValueError("Prompt cannot be empty")
+    edit_intent = detect_edit_intent(norm_raw, fx_mode, full_synth_in_mask)
 
     _ensure_private_dir(prompt_cache_dir)
 
@@ -424,7 +426,7 @@ def resolve_fx_prompt_embedding(
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
         # --- Level 1: Enhancement Cache ---
-        l1_material = f"{PROMPT_CACHE_SCHEMA_VER}|{fx_mode}|{int(auto_enhance)}|{telemetry.get('bucket', '')}|{norm_raw}"
+        l1_material = f"{PROMPT_CACHE_SCHEMA_VER}|{fx_mode}|{edit_intent}|{int(auto_enhance)}|{telemetry.get('bucket', '')}|{norm_raw}"
         l1_hash = hashlib.sha256(l1_material.encode("utf-8")).hexdigest()[:32]
         l1_path = prompt_cache_dir / f"enh_{l1_hash}.json"
 
@@ -457,6 +459,8 @@ def resolve_fx_prompt_embedding(
                         {
                             "raw_prompt": norm_raw,
                             "fx_mode": fx_mode,
+                            "edit_intent": edit_intent,
+                            "full_synth_in_mask": full_synth_in_mask,
                             "telemetry": telemetry,
                             "enhancer_dir": str(enhancer_dir),
                         },
@@ -466,7 +470,8 @@ def resolve_fx_prompt_embedding(
                     final_prompt = sanitize_prompt_text(str(res.get("enhanced_prompt", "")), MAX_ENHANCED_PROMPT_BYTES)
                     if not final_prompt:
                         final_prompt = sanitize_prompt_text(
-                            deterministic_expand(norm_raw, fx_mode, telemetry), MAX_ENHANCED_PROMPT_BYTES
+                            deterministic_expand(norm_raw, fx_mode, telemetry, edit_intent=edit_intent),
+                            MAX_ENHANCED_PROMPT_BYTES,
                         )
                 except RuntimeError as exc:
                     if str(exc) == "cancelled":
@@ -474,11 +479,13 @@ def resolve_fx_prompt_embedding(
                     if emit_info:
                         emit_info(f"Local LLM enhancer fallback ({exc}); using deterministic LTX-2.5 expansion")
                     final_prompt = sanitize_prompt_text(
-                        deterministic_expand(norm_raw, fx_mode, telemetry), MAX_ENHANCED_PROMPT_BYTES
+                        deterministic_expand(norm_raw, fx_mode, telemetry, edit_intent=edit_intent),
+                        MAX_ENHANCED_PROMPT_BYTES,
                     )
             else:
                 final_prompt = sanitize_prompt_text(
-                    deterministic_expand(norm_raw, fx_mode, telemetry), MAX_ENHANCED_PROMPT_BYTES
+                    deterministic_expand(norm_raw, fx_mode, telemetry, edit_intent=edit_intent),
+                    MAX_ENHANCED_PROMPT_BYTES,
                 )
             _atomic_write_json_0600(
                 l1_path,
@@ -487,6 +494,7 @@ def resolve_fx_prompt_embedding(
                     "raw_prompt": norm_raw,
                     "enhanced_prompt": final_prompt,
                     "fx_mode": fx_mode,
+                    "edit_intent": edit_intent,
                     "ts": time.time(),
                 },
             )

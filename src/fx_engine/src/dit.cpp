@@ -197,9 +197,17 @@ std::pair<mx::array, mx::array> computeVideoRopeCosSin(
     int latent_f,
     int latent_h,
     int latent_w,
-    float frame_rate) {
-  if (latent_f <= 0 || latent_h <= 0 || latent_w <= 0 || !(frame_rate > 0.0f)) {
-    throw std::invalid_argument("computeVideoRopeCosSin requires positive dimensions and frame_rate");
+    float frame_rate,
+    float scale_h,
+    float scale_w,
+    float offset_h,
+    float offset_w) {
+  if (latent_f <= 0 || latent_h <= 0 || latent_w <= 0 ||
+      !(frame_rate > 0.0f) || !std::isfinite(frame_rate) ||
+      !(scale_h > 0.0f) || !std::isfinite(scale_h) ||
+      !(scale_w > 0.0f) || !std::isfinite(scale_w) ||
+      !std::isfinite(offset_h) || !std::isfinite(offset_w)) {
+    throw std::invalid_argument("computeVideoRopeCosSin requires positive finite dimensions, frame_rate, and scales");
   }
   constexpr int kInnerDim = 4096;
   constexpr int kNumPosDims = 3;
@@ -222,9 +230,13 @@ std::pair<mx::array, mx::array> computeVideoRopeCosSin(
     f_mids[i] = ((s + e) * 0.5f) / frame_rate;
   }
   std::vector<float> h_mids(latent_h);
-  for (int y = 0; y < latent_h; ++y) h_mids[y] = static_cast<float>(y) * 32.0f + 16.0f;
+  for (int y = 0; y < latent_h; ++y) {
+    h_mids[y] = ((static_cast<float>(y) + 0.5f) * scale_h + offset_h) * 32.0f;
+  }
   std::vector<float> w_mids(latent_w);
-  for (int x = 0; x < latent_w; ++x) w_mids[x] = static_cast<float>(x) * 32.0f + 16.0f;
+  for (int x = 0; x < latent_w; ++x) {
+    w_mids[x] = ((static_cast<float>(x) + 0.5f) * scale_w + offset_w) * 32.0f;
+  }
 
   const int n_tok = latent_f * latent_h * latent_w;
   std::vector<float> cos_buf(static_cast<size_t>(n_tok) * kHalfDim);
@@ -438,7 +450,8 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
     const std::function<void(int, int)>& on_step,
     const CancelFn& is_cancelled,
     const mx::array* uncond_text,
-    float guidance_scale) const {
+    float guidance_scale,
+    const mx::array* ref_latent_5d) const {
   if (clean_latent.ndim() != 5 || clean_latent.shape(0) != 1 || clean_latent.shape(1) != 128) {
     throw std::invalid_argument("FxVideoDit::denoise expects (1, 128, Lf, Lh, Lw) clean_latent");
   }
@@ -514,9 +527,33 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
 
   const auto tiles = planMultiDiffusionTiles(lh, lw);
   const bool use_multidiff = (tiles.size() > 1);
+  const bool use_ref = (ref_latent_5d != nullptr && ref_latent_5d->ndim() == 5 &&
+                        ref_latent_5d->shape(0) == 1 &&
+                        ref_latent_5d->shape(1) == 128 && ref_latent_5d->shape(2) == lf &&
+                        ref_latent_5d->shape(3) > 0 && ref_latent_5d->shape(4) > 0);
 
   if (!use_multidiff) {
     auto [cos_r, sin_r] = computeVideoRopeCosSin(lf, lh, lw, cond_fps);
+    mx::array cos_use = cos_r;
+    mx::array sin_use = sin_r;
+    mx::array mask_use = mask_flat;
+    mx::array ref_tokens{0.0f};
+    if (use_ref) {
+      const int rlh = ref_latent_5d->shape(3);
+      const int rlw = ref_latent_5d->shape(4);
+      const int n_ref = lf * rlh * rlw;
+      ref_tokens = mx::reshape(
+          mx::transpose(mx::astype(*ref_latent_5d, mx::bfloat16), {0, 2, 3, 4, 1}),
+          {n_ref, 128});
+      auto [cos_ref, sin_ref] = computeVideoRopeCosSin(
+          lf, rlh, rlw, cond_fps,
+          static_cast<float>(lh) / static_cast<float>(rlh),
+          static_cast<float>(lw) / static_cast<float>(rlw));
+      cos_use = mx::concatenate({cos_r, cos_ref}, 0);
+      sin_use = mx::concatenate({sin_r, sin_ref}, 0);
+      mask_use = mx::concatenate({mask_flat, mx::zeros({n_ref}, mx::float32)}, 0);
+      mx::eval({ref_tokens, cos_use, sin_use, mask_use});
+    }
 
     for (int i = 0; i < num_steps; ++i) {
       if (is_cancelled && is_cancelled()) {
@@ -526,13 +563,16 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
       const float sigma_next = sigmas[i + 1];
       const StepScalars sc = computeStepScalarsFp64(sigma, sigma_next, eta_clamped);
 
+      mx::array x_in = use_ref ? mx::concatenate({x_tokens, ref_tokens}, 0) : x_tokens;
       mx::array vel = forwardVelocity(
-          x_tokens, mask_flat, sigma, lh * lw, text_bf16, cos_r, sin_r, nullptr);
+          x_in, mask_use, sigma, lh * lw, text_bf16, cos_use, sin_use, nullptr);
+      if (use_ref) vel = mx::slice(vel, {0, 0}, {n_tokens, 128});
       // Smart APG step gating: apply fused Metal APG on high/mid semantic steps (sigma >= 0.55f)
       // and always on step 0 when guidance > 1.01f (so low edit_strength still honors APG!).
       if (g_scale > 1.01f && (sigma >= 0.55f || i == 0)) {
         mx::array vel_u = forwardVelocity(
-            x_tokens, mask_flat, sigma, lh * lw, uncond_bf16, cos_r, sin_r, nullptr);
+            x_in, mask_use, sigma, lh * lw, uncond_bf16, cos_use, sin_use, nullptr);
+        if (use_ref) vel_u = mx::slice(vel_u, {0, 0}, {n_tokens, 128});
         vel = fusedApgGuidedVelocityMetal(vel, vel_u, g_scale, 0.25f, 2.2f);
         mx::eval(vel);
       }
@@ -561,6 +601,14 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
   // --- MultiDiffusion Per-Step Spatial Tiled Fusion Path (4K / 6K / 8K) ---
   mx::array x_grid = mx::reshape(x_tokens, {1, lf, lh, lw, 128});
   mx::array mask_grid = mx::reshape(mask_flat, {1, lf, lh, lw});
+  mx::array ref_grid{0.0f};
+  int rlh_full = 0, rlw_full = 0;
+  if (use_ref) {
+    rlh_full = ref_latent_5d->shape(3);
+    rlw_full = ref_latent_5d->shape(4);
+    ref_grid = mx::transpose(mx::astype(*ref_latent_5d, mx::bfloat16), {0, 2, 3, 4, 1});
+    mx::eval(ref_grid);
+  }
 
   struct PreparedTile {
     MultiDiffTile box;
@@ -568,9 +616,18 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
     mx::array cos_r{0.0f};
     mx::array sin_r{0.0f};
     mx::array tile_bin_mask{0.0f};
+    bool has_ref = false;
+    int rth = 0;
+    int rtw = 0;
+    float off_h = 0.0f;
+    float off_w = 0.0f;
+    mx::array ref_tokens{0.0f};
   };
   std::vector<PreparedTile> prepared;
   prepared.reserve(tiles.size());
+
+  const float scale_h_full = use_ref ? (static_cast<float>(lh) / static_cast<float>(rlh_full)) : 1.0f;
+  const float scale_w_full = use_ref ? (static_cast<float>(lw) / static_cast<float>(rlw_full)) : 1.0f;
 
   for (size_t ti = 0; ti < tiles.size(); ++ti) {
     const auto& tb = tiles[ti];
@@ -602,9 +659,37 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
         mx::slice(mask_grid, {0, 0, tb.y0, tb.x0}, {1, lf, tb.y1, tb.x1}),
         {lf * th * tw});
 
+    int ry0 = 0, ry1 = 0, rx0 = 0, rx1 = 0, rth = 0, rtw = 0;
+    float off_h = 0.0f, off_w = 0.0f;
+    if (use_ref) {
+      ry0 = std::clamp((tb.y0 * rlh_full) / lh, 0, rlh_full - 1);
+      ry1 = std::clamp(std::max(ry0 + 1, (tb.y1 * rlh_full + lh - 1) / lh), ry0 + 1, rlh_full);
+      rx0 = std::clamp((tb.x0 * rlw_full) / lw, 0, rlw_full - 1);
+      rx1 = std::clamp(std::max(rx0 + 1, (tb.x1 * rlw_full + lw - 1) / lw), rx0 + 1, rlw_full);
+      rth = ry1 - ry0;
+      rtw = rx1 - rx0;
+      off_h = static_cast<float>(ry0) * scale_h_full - static_cast<float>(tb.y0);
+      off_w = static_cast<float>(rx0) * scale_w_full - static_cast<float>(tb.x0);
+      const int n_rt = lf * rth * rtw;
+      pt.ref_tokens = mx::reshape(
+          mx::slice(ref_grid, {0, 0, ry0, rx0, 0}, {1, lf, ry1, rx1, 128}),
+          {n_rt, 128});
+      pt.tile_bin_mask = mx::concatenate({pt.tile_bin_mask, mx::zeros({n_rt}, mx::float32)}, 0);
+      pt.has_ref = true;
+      pt.rth = rth;
+      pt.rtw = rtw;
+      pt.off_h = off_h;
+      pt.off_w = off_w;
+    }
+
+    // Share identical RoPE tables across tiles (saves ~6 GB VRAM on 8K MultiDiffusion with ref2x!)
     bool reused = false;
     for (const auto& prev : prepared) {
-      if ((prev.box.y1 - prev.box.y0) == th && (prev.box.x1 - prev.box.x0) == tw) {
+      if ((prev.box.y1 - prev.box.y0) == th && (prev.box.x1 - prev.box.x0) == tw &&
+          prev.has_ref == pt.has_ref &&
+          (!pt.has_ref || (prev.rth == rth && prev.rtw == rtw &&
+                           std::abs(prev.off_h - off_h) < 1e-4f &&
+                           std::abs(prev.off_w - off_w) < 1e-4f))) {
         pt.cos_r = prev.cos_r;
         pt.sin_r = prev.sin_r;
         reused = true;
@@ -613,9 +698,18 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
     }
     if (!reused) {
       auto [cr, sr] = computeVideoRopeCosSin(lf, th, tw, cond_fps);
-      pt.cos_r = std::move(cr);
-      pt.sin_r = std::move(sr);
+      if (pt.has_ref) {
+        auto [cr_ref, sr_ref] = computeVideoRopeCosSin(
+            lf, rth, rtw, cond_fps, scale_h_full, scale_w_full, off_h, off_w);
+        pt.cos_r = mx::concatenate({cr, cr_ref}, 0);
+        pt.sin_r = mx::concatenate({sr, sr_ref}, 0);
+      } else {
+        pt.cos_r = std::move(cr);
+        pt.sin_r = std::move(sr);
+      }
+      mx::eval({pt.cos_r, pt.sin_r});
     }
+    if (pt.has_ref) mx::eval(pt.ref_tokens);
     mx::eval({pt.mask_2d, pt.tile_bin_mask});
     prepared.push_back(std::move(pt));
   }
@@ -647,11 +741,14 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
       mx::array t_sub = mx::reshape(
           mx::slice(x_grid, {0, 0, tb.y0, tb.x0, 0}, {1, lf, tb.y1, tb.x1, 128}),
           {n_tile, 128});
+      mx::array t_in = pt.has_ref ? mx::concatenate({t_sub, pt.ref_tokens}, 0) : t_sub;
       mx::array v_tile = forwardVelocity(
-          t_sub, pt.tile_bin_mask, sigma, th * tw, text_bf16, pt.cos_r, pt.sin_r, &text_kv);
+          t_in, pt.tile_bin_mask, sigma, th * tw, text_bf16, pt.cos_r, pt.sin_r, &text_kv);
+      if (pt.has_ref) v_tile = mx::slice(v_tile, {0, 0}, {n_tile, 128});
       if (do_apg) {
         mx::array v_u_tile = forwardVelocity(
-            t_sub, pt.tile_bin_mask, sigma, th * tw, uncond_bf16, pt.cos_r, pt.sin_r, &uncond_kv);
+            t_in, pt.tile_bin_mask, sigma, th * tw, uncond_bf16, pt.cos_r, pt.sin_r, &uncond_kv);
+        if (pt.has_ref) v_u_tile = mx::slice(v_u_tile, {0, 0}, {n_tile, 128});
         v_tile = fusedApgGuidedVelocityMetal(v_tile, v_u_tile, g_scale, 0.25f, 2.2f);
       }
       mx::array v_grid = mx::reshape(mx::astype(v_tile, mx::float32), {1, lf, th, tw, 128});

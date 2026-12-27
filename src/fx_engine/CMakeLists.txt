@@ -69,6 +69,7 @@ endif()
 
 add_library(ltxfx_mlx_engine STATIC
   src/transport.cpp
+  src/motion_lock.cpp
   src/metal_kernels.cpp
   src/weights.cpp
   src/vae_encoder.cpp
@@ -152,3 +153,6 @@ add_test(NAME fx_schedule_transport COMMAND fx_test_schedule_transport)
 
 add_fx_engine_test(fx_test_metal_kernels tests/test_fx_metal_kernels.cpp)
 add_test(NAME fx_metal_kernels COMMAND fx_test_metal_kernels)
+
+add_fx_engine_test(fx_test_motion_lock tests/test_fx_motion_lock.cpp)
+add_test(NAME fx_motion_lock COMMAND fx_test_motion_lock)

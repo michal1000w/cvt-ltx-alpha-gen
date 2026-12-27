@@ -70,7 +70,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.fx";
 constexpr const char* kPluginLabel = "LTX-FX";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v3";
+constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v4";
 constexpr const char* kDummyVersion = "ltx-fx-dummy-1.0";
 
 // Clip names (AlphaMask avoids Fusion Studio's built-in reserved "EffectMask" pin!)
@@ -932,7 +932,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
     std::sort(lumas.begin(), lumas.end());
     const float p50 = lumas[lumas.size() / 2];
     const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
-    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+    const bool is_float = (img->getPixelDepth() == OFX::eBitDepthFloat);
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95, is_float);
   }
 
   // Multi-frame Auto CS probe (first, mid, last) so a black fade-in at frame 0 never mis-locks an entire clip!
@@ -944,11 +945,13 @@ class LtxFxPlugin : public OFX::ImageEffect {
     std::vector<float> lumas;
     lumas.reserve(3600);
     float max_v = 0.0f;
+    bool any_float = false;
     for (int i = 0; i < 3; ++i) {
       if (i > 0 && probes[i] == probes[i - 1]) continue;
       try {
         std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(static_cast<double>(probes[i])));
         if (!img) continue;
+        if (img->getPixelDepth() == OFX::eBitDepthFloat) any_float = true;
         const OfxRectI b = img->getBounds();
         const int w = b.x2 - b.x1, h = b.y2 - b.y1;
         if (w <= 0 || h <= 0) continue;
@@ -968,7 +971,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     std::sort(lumas.begin(), lumas.end());
     const float p50 = lumas[lumas.size() / 2];
     const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
-    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95, any_float);
   }
 
   int resolveConcreteInputCs(const OFX::Image* img_opt = nullptr, bool img_covers_full_rod = true) const {
@@ -1856,11 +1859,13 @@ class LtxFxPlugin : public OFX::ImageEffect {
       } catch (...) {}
     }
 
+    const bool full_synth = (getChoice(pMaskGenMode_) == 0);
     std::ostringstream req;
     req.imbue(std::locale::classic());
     req << "{"
         << "\"raw_prompt\":\"" << jsonEscapeStr(raw_prompt) << "\","
         << "\"fx_mode\":\"" << resolved_mode << "\","
+        << "\"full_synth_in_mask\":" << (full_synth ? "true" : "false") << ","
         << "\"enhancer_dir\":\"" << jsonEscapeStr(model_dir + "/prompt-enhancer/Qwen2.5-3B-Instruct-4bit") << "\","
         << "\"telemetry\":{"
         << "\"lighting\":\"" << lighting << "\","
@@ -2177,6 +2182,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
        << "\"use_dummy\":" << (use_dummy ? "true" : "false") << ","
        << "\"fx_mode\":\"" << resolved_mode << "\","
        << "\"prompt\":\"" << jsonEscapeStr(effective_prompt) << "\","
+       << "\"raw_prompt\":\"" << jsonEscapeStr(prompt) << "\","
        << "\"auto_enhance\":" << (effective_auto_enhance ? "true" : "false") << ","
        << "\"full_synth_in_mask\":" << (getChoice(pMaskGenMode_) == 0 ? "true" : "false") << ","
        << "\"edit_strength\":" << ai_str << ","

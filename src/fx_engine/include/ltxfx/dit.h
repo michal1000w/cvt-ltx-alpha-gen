@@ -35,11 +35,17 @@ std::vector<float> buildZeroCliffTileWeights1D(
     int ov_hi);
 
 // Precompute LTX-2.5 3D RoPE cos/sin tables: (lf * lh * lw, 32, 64) float32.
+// Optional spatial scale_h/scale_w + offset_h/offset_w (in target latent-grid units) support exact
+// VideoConditionByReferenceLatent alignment on both single-canvas and MultiDiffusion tiles!
 std::pair<mx::array, mx::array> computeVideoRopeCosSin(
     int latent_f,
     int latent_h,
     int latent_w,
-    float frame_rate);
+    float frame_rate,
+    float scale_h = 1.0f,
+    float scale_w = 1.0f,
+    float offset_h = 0.0f,
+    float offset_w = 0.0f);
 
 mx::array computeTimestepEmbeddingFp32(const mx::array& t_scaled, int dim);
 
@@ -108,7 +114,8 @@ class FxVideoDit {
       const std::function<void(int, int)>& on_step = nullptr,
       const CancelFn& is_cancelled = nullptr,
       const mx::array* uncond_text = nullptr,
-      float guidance_scale = 1.0f) const;
+      float guidance_scale = 1.0f,
+      const mx::array* ref_latent_5d = nullptr) const;
 
  private:
   static std::pair<mx::array, mx::array> runAdaLnFp32(

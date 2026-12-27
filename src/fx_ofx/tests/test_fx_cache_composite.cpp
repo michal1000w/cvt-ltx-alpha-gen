@@ -159,13 +159,17 @@ int main() {
       CHECK(std::abs(rr - 0.7f) < 1e-5f && std::abs(rg - 0.3f) < 1e-5f && std::abs(rb - 0.2f) < 1e-5f);
     }
 
-    // Auto-detect: Fusion Linear vs dark sRGB night vs Color super-white (1.08) vs +Inf!
-    CHECK(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f) == kCsRec709Linear);
-    CHECK(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f) == kCsRec709Linear);
-    CHECK(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f) == kCsSrgbDisplay);  // Rec.709 super-white!
-    CHECK(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f) == kCsSrgbDisplay);   // Dark night sRGB!
-    CHECK(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f) == kCsSrgbDisplay);     // Corrupt +Inf pixel!
-    CHECK(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f) == kCsSrgbDisplay);
+    // Auto-detect: Fusion Linear float32 (including overcast daylight max=1.0, p50=0.17, p95=0.37)
+    // vs dark sRGB night vs 8/16-bit integer clips on Fusion vs Color super-white (1.08) vs +Inf!
+    CHECK(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f, true) == kCsRec709Linear);
+    CHECK(autoDetectInputColorSpace(true, 1.0f, 0.17f, 0.37f, true) == kCsRec709Linear);   // Overcast Fusion Linear!
+    CHECK(autoDetectInputColorSpace(true, 1.0f, 0.17f, 0.37f, false) == kCsSrgbDisplay);   // 8/16-bit int never Linear!
+    CHECK(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f, true) == kCsRec709Linear);
+    CHECK(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f, true) == kCsSrgbDisplay);  // Rec.709 super-white!
+    CHECK(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f, true) == kCsSrgbDisplay);   // Dark night sRGB!
+    CHECK(autoDetectInputColorSpace(true, 0.82f, 0.22f, 0.45f, true) == kCsSrgbDisplay);   // Dim indoor sRGB!
+    CHECK(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f, true) == kCsSrgbDisplay);     // Corrupt +Inf pixel!
+    CHECK(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f, true) == kCsSrgbDisplay);
   }
 
   std::cout << "fx_test_cache_composite: ALL PASS\n";

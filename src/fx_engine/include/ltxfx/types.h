@@ -391,6 +391,7 @@ struct EngineConfig {
 struct FxRunRequest {
   FxMode mode = FxMode::GlobalV2V;
   bool full_synth_in_mask = false;
+  bool preserve_plate = true;  // True = additive VFX preserving original architecture via ref2x; False = explicit replacement
   float edit_strength = 0.70f;
   int guide_expand_px = 16;
   bool invert_guide_mask = false;

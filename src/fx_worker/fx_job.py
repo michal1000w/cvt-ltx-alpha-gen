@@ -27,6 +27,7 @@ WORKER_DIR = Path(__file__).resolve().parent
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from fx_enhance_cli import detect_edit_intent
 from fx_prompt import analyze_scene_telemetry, ensure_fx_uncond_embedding, resolve_fx_prompt_embedding
 from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_cache, write_cached_fx_frame
 from ltxfx_worker.oslayer import ProgressWindow, atomic_write_json, is_valid_hex_id, pid_alive, show_dialog
@@ -379,10 +380,21 @@ def main() -> int:
 
         fx_mode = str(cfg["fx_mode"])
         invert_guide = bool(cfg.get("invert_guide_mask", False))
+        full_synth_in_mask = bool(cfg.get("full_synth_in_mask", False))
         raw_prompt = str(cfg.get("prompt", ""))
+        orig_raw = str(cfg.get("raw_prompt", "")).strip()
         auto_enhance = bool(cfg.get("auto_enhance", True))
         first_frame = int(cfg["first_frame"])
         param_sig = str(cfg["param_signature"])
+        # Classify from original user prompt (before Enhance stripped meta-verbs), and also honor manual
+        # replacement edits inside Enhanced Prompt when auto_enhance=False!
+        intent_raw = detect_edit_intent(orig_raw or raw_prompt, fx_mode, full_synth_in_mask)
+        if not auto_enhance and raw_prompt.strip() and detect_edit_intent(raw_prompt, fx_mode, full_synth_in_mask) == "replace":
+            edit_intent = "replace"
+        else:
+            edit_intent = intent_raw
+        preserve_plate = bool(cfg.get("preserve_plate", edit_intent == "preserve"))
+        progress.log(f"Edit intent: {edit_intent} (preserve_plate={preserve_plate})")
 
         if progress.cancelled():
             raise RuntimeError("cancelled")
@@ -393,7 +405,11 @@ def main() -> int:
         # 2. Prompt pipeline (or instant dummy expansion in dev dummy test mode)
         if use_dummy:
             from fx_enhance_cli import deterministic_expand
-            final_prompt = deterministic_expand(raw_prompt or "test fx", fx_mode, telemetry) if auto_enhance else raw_prompt
+            final_prompt = (
+                deterministic_expand(raw_prompt or "test fx", fx_mode, telemetry, edit_intent=edit_intent)
+                if auto_enhance
+                else raw_prompt
+            )
             progress.update(enhanced_prompt=final_prompt, status="Running dummy LTX-FX worker...")
             from fx_dummy_worker import run_dummy_fx
             src_f16 = read_ltxf_fp16(input_bin)
@@ -419,6 +435,7 @@ def main() -> int:
             sock_path=sock_path,
             is_cancelled=progress.cancelled,
             emit_info=lambda m: (progress.log(m), progress.update(frac=0.08 if "Enhanc" in m else 0.14, status=m)),
+            full_synth_in_mask=full_synth_in_mask,
         )
         progress.log(f"Enhanced prompt (cache_hit={cache_hit}): {final_prompt}")
 
@@ -467,7 +484,8 @@ def main() -> int:
         # 5. Send JSON request over AF_UNIX socket & stream chunk completions (thumbnails streamed 1 frame at a time!)
         req_obj = {
             "fx_mode": fx_mode,
-            "full_synth_in_mask": bool(cfg.get("full_synth_in_mask", False)),
+            "full_synth_in_mask": full_synth_in_mask,
+            "preserve_plate": preserve_plate,
             "edit_strength": float(cfg.get("edit_strength", 0.70)),
             "guide_expand_px": int(cfg.get("guide_expand_px", 16)),
             "invert_guide_mask": invert_guide,

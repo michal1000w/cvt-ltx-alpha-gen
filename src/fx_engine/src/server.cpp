@@ -644,6 +644,7 @@ int runSocketServer(
       if (!sm_s.empty()) req.sampler = parseSamplerMode(sm_s);
 
       req.full_synth_in_mask = getBool("full_synth_in_mask", false);
+      req.preserve_plate = getBool("preserve_plate", true);
       const double es = getNum("edit_strength", 0.70);
       if (!std::isfinite(es) || es < 0.05 || es > 1.0) {
         throw std::invalid_argument("edit_strength must be in [0.05, 1.0]");

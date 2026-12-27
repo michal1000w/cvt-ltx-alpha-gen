@@ -1225,7 +1225,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
     std::sort(lumas.begin(), lumas.end());
     const float p50 = lumas[lumas.size() / 2];
     const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
-    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+    const bool is_float = (img->getPixelDepth() == OFX::eBitDepthFloat);
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95, is_float);
   }
 
   int detectInputCsFromClip(int first_f, int last_f, const OFX::Image* bg0_opt = nullptr) const {
@@ -1236,6 +1237,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     std::vector<float> lumas;
     lumas.reserve(3600);
     float max_v = 0.0f;
+    bool any_float = false;
     for (int i = 0; i < 3; ++i) {
       if (i > 0 && probes[i] == probes[i - 1]) continue;
       try {
@@ -1246,6 +1248,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
           img = owned_img.get();
         }
         if (!img) continue;
+        if (img->getPixelDepth() == OFX::eBitDepthFloat) any_float = true;
         const OfxRectI b = img->getBounds();
         const int w = b.x2 - b.x1, h = b.y2 - b.y1;
         if (w <= 0 || h <= 0) continue;
@@ -1265,7 +1268,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     std::sort(lumas.begin(), lumas.end());
     const float p50 = lumas[lumas.size() / 2];
     const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
-    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95, any_float);
   }
 
   int resolveConcreteInputCs(const OFX::Image* img_opt = nullptr, bool img_covers_full_rod = true) const {

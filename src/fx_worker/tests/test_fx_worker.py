@@ -15,7 +15,7 @@ import numpy as np
 WORKER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKER_DIR))
 
-from fx_enhance_cli import deterministic_expand
+from fx_enhance_cli import detect_edit_intent, deterministic_expand
 from fx_prompt import (
     FX_UNCOND_FILENAME,
     _sweep_prompt_cache_locked,
@@ -183,6 +183,74 @@ class TestFxWorker(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertFalse(res["used_llm"])
         self.assertIn("glowing blue portal", res["enhanced_prompt"])
+        self.assertEqual(res["edit_intent"], "replace")
+
+    def test_detect_edit_intent_preserve_vs_replace(self) -> None:
+        # Additive / VFX-on-existing-plate prompts -> preserve original structures!
+        self.assertEqual(
+            detect_edit_intent("the clock tower is burning heavily and emitting a lot of dense smoke", "masked_region"),
+            "preserve",
+        )
+        self.assertEqual(
+            detect_edit_intent("the clock tower becomes engulfed in roaring flames", "masked_region"),
+            "preserve",
+        )
+        self.assertEqual(
+            detect_edit_intent("do not replace the building, just add intense fire and smoke", "masked_region"),
+            "preserve",
+        )
+        self.assertEqual(
+            detect_edit_intent("add heavy rain and wet puddles on the cobblestones", "global_v2v"),
+            "preserve",
+        )
+        self.assertEqual(
+            detect_edit_intent("change the weather to a heavy thunderstorm with lightning", "global_v2v"),
+            "preserve",
+        )
+        self.assertEqual(
+            detect_edit_intent("make the headlights turn on and shine into the fog", "masked_region"),
+            "preserve",
+        )
+        # Explicit replacement / swap / removal / transform-into prompts (including inflections!) -> replace!
+        self.assertEqual(
+            detect_edit_intent("replace the clock tower with a futuristic cyberpunk glass tower", "masked_region"),
+            "replace",
+        )
+        self.assertEqual(
+            detect_edit_intent("turning the clock tower into a glowing crystal spire", "masked_region"),
+            "replace",
+        )
+        self.assertEqual(
+            detect_edit_intent("replaced with a modern glass skyscraper", "masked_region"),
+            "replace",
+        )
+        self.assertEqual(
+            detect_edit_intent("change the building to glass and steel", "masked_region"),
+            "replace",
+        )
+        self.assertEqual(
+            detect_edit_intent("remove the pedestrians from the square", "masked_region"),
+            "replace",
+        )
+        self.assertEqual(
+            detect_edit_intent("turn the scene into a snowy winter night", "global_v2v"),
+            "replace",
+        )
+        # full_synth_in_mask always forces replace intent
+        self.assertEqual(
+            detect_edit_intent("the clock tower is burning heavily", "masked_region", full_synth_in_mask=True),
+            "replace",
+        )
+        # Deterministic expand respects preserve, replace (without meta-verb leak!), and removal (clean-plate!)
+        t = {"motion": "gentle handheld camera movement"}
+        p_out = deterministic_expand("clock tower burning with dense smoke", "masked_region", t, edit_intent="preserve")
+        r_out = deterministic_expand("replace the clock tower with a cyberpunk glass tower", "masked_region", t, edit_intent="replace")
+        rm_out = deterministic_expand("remove the pedestrians from the square", "masked_region", t, edit_intent="replace")
+        self.assertIn("remain completely identical", p_out)
+        self.assertIn("cyberpunk glass tower", r_out)
+        self.assertNotIn("replace the clock tower", r_out.lower())
+        self.assertIn("clean plate", rm_out.lower())
+        self.assertNotIn("pedestrians", rm_out.lower())
 
 
 if __name__ == "__main__":

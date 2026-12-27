@@ -171,13 +171,17 @@ static void testColorSpaceRoundTripAndAutoDetect() {
     assert(dr >= 0.0f && dr <= 1.0f && dg >= 0.0f && dg <= 1.0f && db >= 0.0f && db <= 1.0f);
   }
 
-  // Auto-detect Fusion Linear vs dark night sRGB vs broadcast super-white (1.08) vs +Inf!
-  assert(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f) == kCsRec709Linear);
-  assert(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f) == kCsRec709Linear);
-  assert(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f) == kCsSrgbDisplay);
-  assert(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f) == kCsSrgbDisplay);
-  assert(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f) == kCsSrgbDisplay);
-  assert(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f) == kCsSrgbDisplay);
+  // Auto-detect Fusion Linear float32 (including overcast daylight p50=0.17, p95=0.37)
+  // vs integer clips vs dark night / dim indoor sRGB vs broadcast super-white (1.08) vs +Inf!
+  assert(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f, true) == kCsRec709Linear);
+  assert(autoDetectInputColorSpace(true, 1.0f, 0.17f, 0.37f, true) == kCsRec709Linear);
+  assert(autoDetectInputColorSpace(true, 1.0f, 0.17f, 0.37f, false) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f, true) == kCsRec709Linear);
+  assert(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f, true) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f, true) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 0.82f, 0.22f, 0.45f, true) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f, true) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f, true) == kCsSrgbDisplay);
 }
 
 int main() {
