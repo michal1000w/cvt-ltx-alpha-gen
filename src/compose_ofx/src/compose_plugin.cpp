@@ -18,9 +18,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,9 +34,11 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "compose_cache.h"
+#include "compose_color.h"
 #include "compose_harmonizer.h"
 #include "compose_transport.h"
 #include "compose_user_config.h"
@@ -45,11 +49,11 @@
 #include "process.h"
 
 #ifndef LTXCOMPOSE_VERSION
-#define LTXCOMPOSE_VERSION "1.0.0"
+#define LTXCOMPOSE_VERSION "1.1.0"
 #endif
 #ifndef LTXCOMPOSE_VERSION_MAJOR
 #define LTXCOMPOSE_VERSION_MAJOR 1
-#define LTXCOMPOSE_VERSION_MINOR 0
+#define LTXCOMPOSE_VERSION_MINOR 1
 #endif
 #ifndef LTXAG_DEV_BUILD
 #define LTXAG_DEV_BUILD 1
@@ -67,7 +71,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.compose";
 constexpr const char* kPluginLabel = "LTX-Compose";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-compose-mlx-cpp-v1";
+constexpr const char* kModelVersion = "ltx2.5-compose-mlx-cpp-v2";
 constexpr const char* kDummyVersion = "ltx-compose-dummy-1.0";
 
 constexpr const char* kClipForeground = "Foreground";
@@ -149,6 +153,8 @@ const char* const kVaePrecKeys[] = {"auto", "fp32"};
 constexpr const char* kPHarmStrength = "harmonizeStrength";
 constexpr const char* kPQuality = "qualityMode";
 constexpr const char* kPWorkScale = "workingScale";
+constexpr const char* kPInputCs = "inputColorSpace";
+constexpr const char* kPOutputCs = "outputColorSpace";
 constexpr const char* kPLightingHint = "lightingHint";
 constexpr const char* kPAutoEnhance = "autoEnhancePrompt";
 constexpr const char* kPEnhancePrompt = "enhancePrompt";
@@ -215,6 +221,7 @@ constexpr const char* kPActiveJobId = "activeJobId";
 constexpr const char* kPRefreshTick = "refreshTick";
 constexpr const char* kPEnhancedUserEdited = "enhancedUserEdited";
 constexpr const char* kPEnhancedHintSig = "enhancedHintSig";
+constexpr const char* kPDetectedInCs = "detectedInputCs";
 
 inline OfxRectI rectDToI(const OfxRectD& r) {
   return {
@@ -474,8 +481,9 @@ class GlobalMaskCaptureCache {
 // ---------------------------------------------------------------------------
 // Multi-Depth Pixel Readers & Pre-Premultiplied Bilinear Sampler
 // ---------------------------------------------------------------------------
+// Preserve finite HDR (>1.0) and wide-gamut negative values on raw float32 reads (zero clipping on untouched BG/FG!)
 inline float sanitizePx(float v) {
-  return std::isfinite(v) ? std::max(0.0f, std::min(100.0f, v)) : 0.0f;
+  return std::isfinite(v) ? std::max(-65504.0f, std::min(65504.0f, v)) : 0.0f;
 }
 
 inline void readImageRgba(const OFX::Image* img, int x, int y, float& r, float& g, float& b, float& a) {
@@ -588,14 +596,14 @@ inline void sampleFgStraightAndAlpha(
     float r, g, b, fa;
     readImageRgba(fg_img, ix, iy, r, g, b, fa);
     if (fg_is_straight) {
-      out_sr = clamp01Cmp(r);
-      out_sg = clamp01Cmp(g);
-      out_sb = clamp01Cmp(b);
+      out_sr = sanitizePx(r);
+      out_sg = sanitizePx(g);
+      out_sb = sanitizePx(b);
     } else if (fa > 1e-4f) {
       const float inv = 1.0f / fa;
-      out_sr = clamp01Cmp(r * inv);
-      out_sg = clamp01Cmp(g * inv);
-      out_sb = clamp01Cmp(b * inv);
+      out_sr = sanitizePx(r * inv);
+      out_sg = sanitizePx(g * inv);
+      out_sb = sanitizePx(b * inv);
     }
     out_a = fa;
   } else {
@@ -633,9 +641,9 @@ inline void sampleFgStraightAndAlpha(
     out_a = pa;
     if (pa > 1e-4f) {
       const float inv = 1.0f / pa;
-      out_sr = clamp01Cmp(pr * inv);
-      out_sg = clamp01Cmp(pg * inv);
-      out_sb = clamp01Cmp(pb * inv);
+      out_sr = sanitizePx(pr * inv);
+      out_sg = sanitizePx(pg * inv);
+      out_sb = sanitizePx(pb * inv);
     }
   }
 
@@ -713,7 +721,7 @@ struct QuickBgTelemetry {
   std::string fingerprint = "default";
 };
 
-QuickBgTelemetry analyzeQuickBgTelemetry(const OFX::Image* bg_img) {
+QuickBgTelemetry analyzeQuickBgTelemetry(const OFX::Image* bg_img, int resolved_in_cs = kCsSrgbDisplay) {
   QuickBgTelemetry t;
   if (!bg_img) return t;
   const OfxRectI b = bg_img->getBounds();
@@ -730,8 +738,10 @@ QuickBgTelemetry analyzeQuickBgTelemetry(const OFX::Image* bg_img) {
   for (int y = b.y1; y < b.y2; y += sy) {
     const bool is_top = (y - b.y1) >= (h / 2);  // Bottom-up OpenFX!
     for (int x = b.x1; x < b.x2; x += sx) {
-      float r, g, bl, a;
-      readImageRgba(bg_img, x, y, r, g, bl, a);
+      float raw_r, raw_g, raw_bl, a;
+      readImageRgba(bg_img, x, y, raw_r, raw_g, raw_bl, a);
+      float r, g, bl;
+      colorSpaceToDisplaySrgb(raw_r, raw_g, raw_bl, resolved_in_cs, r, g, bl);
       const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
       lums.push_back(lum);
       sum_r += r; sum_g += g; sum_b += bl;
@@ -831,6 +841,8 @@ class ComposeRenderProcessor : public OFX::MultiThread::Processor {
   ComposeOutputMode output_mode = ComposeOutputMode::UnifiedPlate;
   int view_mode = 0;
   float wipe_pos = 0.5f;
+  int resolved_in_cs = kCsSrgbDisplay;
+  int resolved_out_cs = kCsSrgbDisplay;
 
   // Optional status badge
   const std::vector<float>* badge_matte = nullptr;
@@ -880,9 +892,11 @@ class ComposeRenderProcessor : public OFX::MultiThread::Processor {
       const float v_norm = clamp01Cmp(static_cast<float>((by_canon - bg_rod.y1) / rod_h));
 
       for (int x = render_win.x1; x < render_win.x2; ++x) {
-        float br, bg, bb, ba;
-        readImageRgba(bg_img, x, y, br, bg, bb, ba);
+        float br_raw, bg_raw, bb_raw, ba;
+        readImageRgba(bg_img, x, y, br_raw, bg_raw, bb_raw, ba);
         if (!bg_img) ba = 1.0f;
+        float br, bg, bb;
+        colorSpaceToDisplaySrgb(br_raw, bg_raw, bb_raw, resolved_in_cs, br, bg, bb);
 
         const double bx_canon = (static_cast<double>(x) + 0.5) * inv_rsx;
         const float u_norm = clamp01Cmp(static_cast<float>((bx_canon - bg_rod.x1) / rod_w));
@@ -891,13 +905,15 @@ class ComposeRenderProcessor : public OFX::MultiThread::Processor {
         if (fg_img) {
           double fx_c = 0.0, fy_c = 0.0;
           xform.mapBgToFg(bx_canon, by_canon, fx_c, fy_c);
+          float fr_raw = 0.0f, fg_raw = 0.0f, fb_raw = 0.0f;
           sampleFgStraightAndAlpha(
               fg_img, mask_img, fallback_mask,
               fx_c, fy_c, rsx, rsy,
               xform.is_canonical_identity, fg_is_straight,
               mask_source, mask_channel, mask_alpha_varies, invert_mask,
               fg_rod, mask_rod, mask_uv_remap,
-              fr, fg_c, fb, fa);
+              fr_raw, fg_raw, fb_raw, fa);
+          colorSpaceToDisplaySrgb(fr_raw, fg_raw, fb_raw, resolved_in_cs, fr, fg_c, fb);
         }
 
         const float naive_r = fr * fa + br * (1.0f - fa);
@@ -979,17 +995,22 @@ class ComposeRenderProcessor : public OFX::MultiThread::Processor {
         }
 
         // Apply Output Mode (Unified Plate vs Regularized Unmixed FG Premult / Straight!)
+        // Always unmix to STRAIGHT Display sRGB first so displaySrgbToColorSpace() runs on straight color,
+        // then premultiply by alpha AFTER nonlinear encoding (prevents Linear/ACEScg dark edge halos and
+        // ACEScct non-zero transparent background veil!).
         float or_v = final_r, og_v = final_g, ob_v = final_b, oa_v = final_a;
+        const bool want_premult_fg = (output_mode == ComposeOutputMode::HarmonizedFgPremult);
         if (output_mode != ComposeOutputMode::UnifiedPlate) {
           unmixHarmonizedFg(
               final_r, final_g, final_b,
               br, bg, bb,
               s1_fg_r, s1_fg_g, s1_fg_b,
-              fa, output_mode,
+              fa, ComposeOutputMode::HarmonizedFgStraight,
               or_v, og_v, ob_v, oa_v);
         }
 
         // Apply View Mode
+        bool on_badge_pixel = false;
         if (view_mode == 1) {
           if (u_norm < wipe_pos) {
             or_v = naive_r; og_v = naive_g; ob_v = naive_b; oa_v = 1.0f;
@@ -1014,6 +1035,38 @@ class ComposeRenderProcessor : public OFX::MultiThread::Processor {
           const int by_td = badge_h - 1 - by_bu;
           if ((*badge_matte)[static_cast<size_t>(by_td) * badge_w + bx] > 0.5f) {
             or_v = 1.0f; og_v = 0.85f; ob_v = 0.15f; oa_v = 1.0f;
+            on_badge_pixel = true;
+          }
+        }
+
+        // Convert Display sRGB back into target Output Color Space (preserve exact original HDR/wide-gamut
+        // BG pixel outside active zone & Stage-1 shadow when Output Color Space == Same as Input!).
+        const bool is_data_view = (view_mode == 5);
+        if (!is_data_view) {
+          const bool pixel_has_effect = have_neural
+              ? (active_zone > 1e-5f)
+              : (fa > 1e-5f || (stage1_field && stage1_field->valid && stage1_params.shadow_strength > 1e-4f));
+          const bool untouched_bg =
+              (resolved_out_cs == resolved_in_cs && output_mode == ComposeOutputMode::UnifiedPlate &&
+               view_mode == 0 && !pixel_has_effect && !on_badge_pixel);
+          if (untouched_bg) {
+            or_v = br_raw; og_v = bg_raw; ob_v = bb_raw;
+          } else {
+            const bool apply_post_premult =
+                (want_premult_fg && (view_mode == 0 || (view_mode == 1 && u_norm >= wipe_pos)) && !on_badge_pixel);
+            if (apply_post_premult && oa_v <= 1e-4f) {
+              or_v = og_v = ob_v = 0.0f;
+            } else {
+              float cr, cg, cb;
+              displaySrgbToColorSpace(or_v, og_v, ob_v, resolved_out_cs, cr, cg, cb);
+              if (apply_post_premult) {
+                or_v = cr * oa_v;
+                og_v = cg * oa_v;
+                ob_v = cb * oa_v;
+              } else {
+                or_v = cr; og_v = cg; ob_v = cb;
+              }
+            }
           }
         }
 
@@ -1056,6 +1109,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
     pHarmStrength_ = fetchDoubleParam(kPHarmStrength);
     pQuality_ = fetchChoiceParam(kPQuality);
     pWorkScale_ = fetchChoiceParam(kPWorkScale);
+    pInputCs_ = fetchChoiceParam(kPInputCs);
+    pOutputCs_ = fetchChoiceParam(kPOutputCs);
     pLightingHint_ = fetchStringParam(kPLightingHint);
     pAutoEnhance_ = fetchBooleanParam(kPAutoEnhance);
     pEnhancedPrompt_ = fetchStringParam(kPEnhancedPrompt);
@@ -1110,6 +1165,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     pRefreshTick_ = fetchIntParam(kPRefreshTick);
     pEnhancedUserEdited_ = fetchBooleanParam(kPEnhancedUserEdited);
     pEnhancedHintSig_ = fetchStringParam(kPEnhancedHintSig);
+    pDetectedInCs_ = fetchIntParam(kPDetectedInCs);
 
     // Initialize persistent defaults ONCE without overwriting saved project state
     std::string nid;
@@ -1121,6 +1177,166 @@ class LtxComposePlugin : public OFX::ImageEffect {
     pCacheDir_->getValue(cdir);
     if (mdir.empty()) pModelDir_->setValue(defaultComposeModelDir());
     if (cdir.empty()) pCacheDir_->setValue(defaultComposeCacheDir());
+  }
+
+  ~LtxComposePlugin() override {
+    stopWatcher();
+  }
+
+  bool isFusionPage() const {
+    const OFX::ImageEffectHostDescription* hd = OFX::getImageEffectHostDescription();
+    if (hd) {
+      std::string hn = hd->hostName + " " + hd->hostLabel;
+      for (char& c : hn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      const bool is_resolve = (hn.find("resolve") != std::string::npos);
+      if (!is_resolve && hn.find("fusion") != std::string::npos) return true;
+    }
+    if (!dstClip_) return false;
+    try {
+      OfxRangeD dr = dstClip_->getFrameRange();
+      return dr.max < dr.min;  // Resolve Fusion page reports empty dst range [0, -1]; Edit/Color report [0, N-1]
+    } catch (...) {
+      return true;  // Resolve Fusion page can throw kOfxStatFailed on dst_->getFrameRange()
+    }
+  }
+
+  int detectInputCsFromImage(const OFX::Image* img) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    if (!img) return kCsSrgbDisplay;
+    const OfxRectI b = img->getBounds();
+    const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+    if (w <= 0 || h <= 0) return kCsSrgbDisplay;
+    const int sx = std::max(1, w / 32), sy = std::max(1, h / 32);
+    std::vector<float> lumas;
+    lumas.reserve(1200);
+    float max_v = 0.0f;
+    for (int y = b.y1; y < b.y2; y += sy) {
+      for (int x = b.x1; x < b.x2; x += sx) {
+        float r, g, bl, a;
+        readImageRgba(img, x, y, r, g, bl, a);
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) continue;
+        max_v = std::max(max_v, std::max(r, std::max(g, bl)));
+        const float l = std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * bl);
+        lumas.push_back(l);
+      }
+    }
+    if (lumas.empty()) return kCsSrgbDisplay;
+    std::sort(lumas.begin(), lumas.end());
+    const float p50 = lumas[lumas.size() / 2];
+    const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+  }
+
+  int detectInputCsFromClip(int first_f, int last_f) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    if (!bgClip_ || !bgClip_->isConnected()) return kCsSrgbDisplay;
+    const int probes[3] = {first_f, (first_f + last_f) / 2, last_f};
+    std::vector<float> lumas;
+    lumas.reserve(3600);
+    float max_v = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0 && probes[i] == probes[i - 1]) continue;
+      try {
+        std::unique_ptr<OFX::Image> img(bgClip_->fetchImage(static_cast<double>(probes[i])));
+        if (!img) continue;
+        const OfxRectI b = img->getBounds();
+        const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+        if (w <= 0 || h <= 0) continue;
+        const int sx = std::max(1, w / 32), sy = std::max(1, h / 32);
+        for (int y = b.y1; y < b.y2; y += sy) {
+          for (int x = b.x1; x < b.x2; x += sx) {
+            float r, g, bl, a;
+            readImageRgba(img.get(), x, y, r, g, bl, a);
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) continue;
+            max_v = std::max(max_v, std::max(r, std::max(g, bl)));
+            lumas.push_back(std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * bl));
+          }
+        }
+      } catch (...) {}
+    }
+    if (lumas.empty()) return kCsSrgbDisplay;
+    std::sort(lumas.begin(), lumas.end());
+    const float p50 = lumas[lumas.size() / 2];
+    const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+  }
+
+  int resolveConcreteInputCs(const OFX::Image* img_opt = nullptr, bool img_covers_full_rod = true) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    const int saved = getInt(pDetectedInCs_);
+    if (saved >= kCsSrgbDisplay && saved < kNumColorSpaces) return saved;
+    if (img_opt && img_covers_full_rod) return detectInputCsFromImage(img_opt);
+    return kCsSrgbDisplay;
+  }
+
+  void bumpRefreshTick() {
+    std::lock_guard<std::mutex> lk(tickMu_);
+    pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+  }
+
+  void stopWatcher() {
+    {
+      std::lock_guard<std::mutex> lk(watchMu_);
+      watchStop_ = true;
+    }
+    watchCv_.notify_all();
+    if (watcher_.joinable()) watcher_.join();
+  }
+
+  void startWatcher(const std::string& job_id, const std::string& cache_dir) {
+    stopWatcher();
+    {
+      std::lock_guard<std::mutex> lk(watchMu_);
+      watchStop_ = false;
+    }
+    watcher_ = std::thread([this, job_id, cache_dir]() {
+      const std::string jpath = cache_dir + "/jobs/" + job_id + ".json";
+      std::string last_status;
+      int last_done = -1;
+      bool populated_enh = false;
+      const auto t0 = std::chrono::steady_clock::now();
+      while (true) {
+        {
+          std::unique_lock<std::mutex> lk(watchMu_);
+          if (watchCv_.wait_for(lk, std::chrono::milliseconds(400), [this]() { return watchStop_; })) {
+            break;
+          }
+        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::hours(6)) break;
+        ComposeJobStatus st = readComposeJobStatusJson(jpath);
+        if (!st.valid) continue;
+        try {
+          if (!st.status.empty() && st.status != last_status) {
+            last_status = st.status;
+            pStatus_->setValue(st.status);
+          }
+          if (!populated_enh && !st.enhanced_prompt.empty()) {
+            if (currentEffectiveManualPrompt().empty()) {
+              // Reset override flags BEFORE writing pEnhancedPrompt_ so there is zero transient cache-key window!
+              pEnhancedUserEdited_->setValue(false);
+              pEnhancedHintSig_->setValue("");
+              pEnhancedPrompt_->setValue(st.enhanced_prompt);
+            }
+            populated_enh = true;
+          }
+          const bool terminal = (st.state == "done" || st.state == "error" || st.state == "cancelled");
+          if (terminal) {
+            pActiveJobId_->setValue("");
+            bumpRefreshTick();
+            break;
+          }
+          if (st.done_frames > last_done && st.done_frames > 0) {
+            last_done = st.done_frames;
+            bumpRefreshTick();
+          }
+        } catch (...) {
+          break;
+        }
+      }
+    });
   }
 
   // Safely read canonical clip RoD even in chained OFX graphs (divides pixel bounds by renderScale on fallback!)
@@ -1145,7 +1361,18 @@ class LtxComposePlugin : public OFX::ImageEffect {
   void getClipPreferences(OFX::ClipPreferencesSetter& prefs) override {
     if (bgClip_ && bgClip_->isConnected()) {
       prefs.setClipComponents(*dstClip_, OFX::ePixelComponentRGBA);
-      prefs.setClipBitDepth(*dstClip_, bgClip_->getPixelDepth());
+      const OFX::BitDepthEnum bg_depth = bgClip_->getPixelDepth();
+      if (OFX::getImageEffectHostDescription()->supportsMultipleClipDepths && bg_depth != OFX::eBitDepthNone) {
+        prefs.setClipBitDepth(*dstClip_, bg_depth);
+      }
+    }
+    const ComposeOutputMode om = static_cast<ComposeOutputMode>(getChoice(pOutputMode_));
+    if (om == ComposeOutputMode::HarmonizedFgStraight) {
+      prefs.setOutputPremultiplication(OFX::eImageUnPreMultiplied);
+    } else if (om == ComposeOutputMode::HarmonizedFgPremult) {
+      prefs.setOutputPremultiplication(OFX::eImagePreMultiplied);
+    } else {
+      prefs.setOutputPremultiplication(OFX::eImageOpaque);
     }
     prefs.setOutputFrameVarying(true);
   }
@@ -1190,16 +1417,22 @@ class LtxComposePlugin : public OFX::ImageEffect {
     try { if (bgClip_) sr = bgClip_->getFrameRange(); } catch (...) {}
     double lo = sr.min;
     double hi = sr.max;
-    if (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo || (hi - lo) >= 1000000.0) {
+    const bool infinite_bg = (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo || (hi - lo) >= 1000000.0);
+    if (infinite_bg) {
       lo = hi = current_time;
     }
 
-    // Intersect with timeline bounds and dstClip range (prevents Resolve source-handle overshoot!)
+    // Intersect with timeline bounds and dstClip range (prevents Resolve source-handle overshoot,
+    // while allowing infinite Fusion generator BGs like Background/FastNoise to use the full comp range!)
     double tl_lo = 0.0, tl_hi = -1.0;
     try { timeLineGetBounds(tl_lo, tl_hi); } catch (...) {}
-    if (tl_hi >= tl_lo && (tl_hi - tl_lo) < (hi - lo) + 0.5) {
-      if (tl_lo > lo) lo = tl_lo;
-      if (tl_hi < hi) hi = tl_hi;
+    if (tl_hi >= tl_lo && (infinite_bg || (tl_hi - tl_lo) < (hi - lo) + 0.5)) {
+      if (infinite_bg) {
+        lo = tl_lo; hi = tl_hi;
+      } else {
+        if (tl_lo > lo) lo = tl_lo;
+        if (tl_hi < hi) hi = tl_hi;
+      }
     }
     if (dstClip_) {
       try {
@@ -1269,7 +1502,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     return "";
   }
 
-  std::string computeParamSig(const std::string& manual_enh_override) const {
+  std::string computeParamSig(const std::string& manual_enh_override, int resolved_in_cs) const {
     std::string hint;
     pLightingHint_->getValue(hint);
     bool dummy = false;
@@ -1279,6 +1512,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     std::ostringstream os;
     os.imbue(std::locale::classic());
     os << (dummy ? kDummyVersion : kModelVersion)
+       << "|cs=" << resolved_in_cs
        << "|hs=" << std::fixed << std::setprecision(3) << getDbl(pHarmStrength_)
        << "|em=" << getDbl(pExposureMatch_)
        << "|cm=" << getDbl(pColorMatch_)
@@ -1350,9 +1584,9 @@ class LtxComposePlugin : public OFX::ImageEffect {
     }
     // Never clobber an explicit manual/previewed prompt override (preserves exact cache param_sig!).
     if (!st.enhanced_prompt.empty() && currentEffectiveManualPrompt().empty()) {
-      pEnhancedPrompt_->setValue(st.enhanced_prompt);
       pEnhancedUserEdited_->setValue(false);
       pEnhancedHintSig_->setValue("");
+      pEnhancedPrompt_->setValue(st.enhanced_prompt);
     }
     if (st.state == "done" || st.state == "error" || st.state == "cancelled") {
       pActiveJobId_->setValue("");
@@ -1376,11 +1610,14 @@ class LtxComposePlugin : public OFX::ImageEffect {
     std::string hint;
     pLightingHint_->getValue(hint);
 
-    // Sample current background frame for instant scene-aware telemetry!
+    // Sample current background frame for instant scene-aware telemetry (color-space aware!)
     QuickBgTelemetry tel;
     if (bgClip_ && bgClip_->isConnected()) {
       std::unique_ptr<OFX::Image> bg(bgClip_->fetchImage(time));
-      if (bg) tel = analyzeQuickBgTelemetry(bg.get());
+      if (bg) {
+        const int tel_cs = resolveConcreteInputCs(bg.get(), true);
+        tel = analyzeQuickBgTelemetry(bg.get(), tel_cs);
+      }
     }
 
     pStatus_->setValue(hint.empty()
@@ -1439,6 +1676,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
   }
 
   void stageAndLaunchJob(double time) {
+    stopWatcher();  // Stop any prior watcher BEFORE staging or touching pActiveJobId_!
     if (!bgClip_ || !bgClip_->isConnected()) {
       pStatus_->setValue("Error: Connect a Background clip to Source first.");
       return;
@@ -1498,6 +1736,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
       return;
     }
     const std::string manual_enh = currentEffectiveManualPrompt();
+    const int resolved_in_cs = detectInputCsFromClip(first_f, last_f);
+    pDetectedInCs_->setValue(resolved_in_cs);
 
     // Choose staging directory with disk space safety check
     const uint64_t staged_bytes = static_cast<uint64_t>(n_frames) * static_cast<uint64_t>(H) *
@@ -1518,7 +1758,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     const std::string job_id = randomHexId24();
     const std::string input_bin = staging_dir + "/ltxc_in_" + job_id + ".bin";
     const std::string cfg_json = staging_dir + "/ltxc_cfg_" + job_id + ".json";
-    const std::string param_sig = computeParamSig(manual_enh);
+    const std::string param_sig = computeParamSig(manual_enh, resolved_in_cs);
 
     // Stream frames 1-by-1 into LTXC 7-ch FP16 file [bg_r,g,b, fg_r,g,b, alpha] TOP-DOWN!
     LtxcStreamWriter writer;
@@ -1586,20 +1826,24 @@ class LtxComposePlugin : public OFX::ImageEffect {
         float* row = frame_buf.data() + static_cast<size_t>(y_td) * W * 7ULL;
         for (int x = 0; x < W; ++x) {
           const int x_bu = bg_rod.x1 + x;
-          float br, bg, bb, ba;
-          readImageRgba(bg_ptr, x_bu, y_bu, br, bg, bb, ba);
+          float br_raw, bg_raw, bb_raw, ba;
+          readImageRgba(bg_ptr, x_bu, y_bu, br_raw, bg_raw, bb_raw, ba);
+          float br, bg, bb;
+          colorSpaceToDisplaySrgb(br_raw, bg_raw, bb_raw, resolved_in_cs, br, bg, bb);
 
           float fr = 0.0f, fg_c = 0.0f, fb = 0.0f, fa = 0.0f;
           if (fg_img) {
             double fx_c = 0.0, fy_c = 0.0;
             xform.mapBgToFg(static_cast<double>(x_bu) + 0.5, by_c, fx_c, fy_c);
+            float fr_raw = 0.0f, fg_raw = 0.0f, fb_raw = 0.0f;
             sampleFgStraightAndAlpha(
                 fg_img.get(), mk_img.get(), fb_ptr,
                 fx_c, fy_c, 1.0, 1.0,
                 xform.is_canonical_identity, fg_is_straight,
                 mask_source, mask_channel, mk_av, invert_mask,
                 fg_rod, mk_rod, mk_uv,
-                fr, fg_c, fb, fa);
+                fr_raw, fg_raw, fb_raw, fa);
+            colorSpaceToDisplaySrgb(fr_raw, fg_raw, fb_raw, resolved_in_cs, fr, fg_c, fb);
           }
 
           row[x * 7 + 0] = clamp01Cmp(br);
@@ -1700,46 +1944,52 @@ class LtxComposePlugin : public OFX::ImageEffect {
     }
 
     pActiveJobId_->setValue(job_id);
-    pStatus_->setValue("Started LTX-Compose (" + std::to_string(n_frames) + "f, " +
-                       std::to_string(W) + "x" + std::to_string(H) + "). Progress bar active.");
-    pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+    pStatus_->setValue("Processing LTX-Compose (" + std::to_string(n_frames) + "f, " +
+                       std::to_string(W) + "x" + std::to_string(H) + ", " +
+                       inputColorSpaceNames()[resolved_in_cs] + ")...");
+    bumpRefreshTick();
+    startWatcher(job_id, cdir);
   }
 
   void changedClip(const OFX::InstanceChangedArgs&, const std::string& clipName) override {
-    // Swapping the Background clip invalidates any non-user-edited preview prompt so zero-prompt
-    // auto-telemetry runs fresh on the new scene (prevents stale-lock across shots!).
-    if (clipName == kOfxImageEffectSimpleSourceClipName && !getBool(pEnhancedUserEdited_)) {
-      pEnhancedHintSig_->setValue("");
+    // Swapping the Background clip invalidates any non-user-edited preview prompt and cached auto CS!
+    if (clipName == kOfxImageEffectSimpleSourceClipName) {
+      if (!getBool(pEnhancedUserEdited_)) pEnhancedHintSig_->setValue("");
+      if (getChoice(pInputCs_) == kCsAuto) pDetectedInCs_->setValue(0);
     }
   }
 
   void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName) override {
-    if (inChangedParam_) return;
+    if (args.reason != OFX::eChangeUserEdit) return;
+    if (inChangedParam_.exchange(true)) return;
     struct Guard {
-      bool& f;
-      explicit Guard(bool& b) : f(b) { f = true; }
-      ~Guard() { f = false; }
+      std::atomic<bool>& f;
+      explicit Guard(std::atomic<bool>& b) : f(b) {}
+      ~Guard() { f.store(false); }
     } guard(inChangedParam_);
 
     try {
-      if (paramName == kPEnhancedPrompt && args.reason == OFX::eChangeUserEdit) {
-        pEnhancedUserEdited_->setValue(true);
+      if (paramName == kPEnhancedPrompt) {
+        std::string enh;
+        pEnhancedPrompt_->getValue(enh);
+        pEnhancedUserEdited_->setValue(!normalizePromptWs(enh).empty());
         return;
       }
-      if (paramName == kPLightingHint && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPLightingHint) {
         pEnhancedUserEdited_->setValue(false);
         pEnhancedHintSig_->setValue("");
         return;
       }
-      if (paramName == kPEnhancePrompt && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPEnhancePrompt) {
         enhancePromptPreview(args.time);
         return;
       }
-      if (paramName == kPProcess && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPProcess) {
         stageAndLaunchJob(args.time);
         return;
       }
-      if (paramName == kPCancel && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPCancel) {
+        stopWatcher();
         std::string jid;
         pActiveJobId_->getValue(jid);
         if (!jid.empty()) {
@@ -1748,25 +1998,30 @@ class LtxComposePlugin : public OFX::ImageEffect {
           ::mkdir((cdir + "/jobs").c_str(), 0700);
           writeCancelMarker(cdir + "/jobs/" + jid + ".cancel");
           pStatus_->setValue("Cancelling active LTX-Compose job...");
+          startWatcher(jid, cdir);
         } else {
           pStatus_->setValue("No active LTX-Compose job to cancel.");
         }
         return;
       }
-      if (paramName == kPRefresh && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPRefresh) {
         pollActiveJobOnUiThread(getCacheDir());
-        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+        bumpRefreshTick();
         return;
       }
-      if ((paramName == kPPurgeNode || paramName == kPPurgeAll) && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPPurgeNode || paramName == kPPurgeAll) {
         const bool all = (paramName == kPPurgeAll);
         purgeComposeFrameCache(getCacheDir(), all);
         pStatus_->setValue(all ? "Purged all LTX-Compose frame & prompt caches." : "Purged LTX-Compose frame cache.");
-        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+        bumpRefreshTick();
         return;
       }
-      if ((paramName == kPModelDir || paramName == kPCacheDir) && args.reason == OFX::eChangeUserEdit) {
+      if (paramName == kPModelDir || paramName == kPCacheDir) {
         saveComposeUserConfig(getModelDir(), getCacheDir());
+        return;
+      }
+      if (paramName == kPInputCs) {
+        if (getChoice(pInputCs_) == kCsAuto) pDetectedInCs_->setValue(0);
         return;
       }
     } catch (const std::exception& e) {
@@ -1832,11 +2087,6 @@ class LtxComposePlugin : public OFX::ImageEffect {
     const std::string cdir = getCacheDir();
     const bool job_running = peekActiveJobRunning(cdir);
 
-    // Lookup cached neural harmonized plate using pure parameter-state param_sig!
-    const std::string manual_enh = currentEffectiveManualPrompt();
-    const std::string param_sig = computeParamSig(manual_enh);
-    const std::string cache_key = composeFrameCacheKey(node_id, frame_num, param_sig, 0);
-
     auto coversFullRod = [&](const OfxRectI& b, const OfxRectI& rod) -> bool {
       return b.x1 <= static_cast<int>(std::floor(rod.x1 * rsx)) + 1 &&
              b.y1 <= static_cast<int>(std::floor(rod.y1 * rsy)) + 1 &&
@@ -1844,12 +2094,21 @@ class LtxComposePlugin : public OFX::ImageEffect {
              b.y2 >= static_cast<int>(std::ceil(rod.y2 * rsy)) - 1;
     };
 
+    // Lookup cached neural harmonized plate using pure parameter-state param_sig!
+    const bool bg_full_rod = coversFullRod(bg->getBounds(), bg_rod);
+    const int resolved_in_cs = resolveConcreteInputCs(bg.get(), bg_full_rod);
+    const int out_cs_sel = getChoice(pOutputCs_);
+    const int resolved_out_cs = (out_cs_sel >= kCsSrgbDisplay && out_cs_sel < kNumColorSpaces) ? out_cs_sel : resolved_in_cs;
+    const std::string manual_enh = currentEffectiveManualPrompt();
+    const std::string param_sig = computeParamSig(manual_enh, resolved_in_cs);
+    const std::string cache_key = composeFrameCacheKey(node_id, frame_num, param_sig, 0);
+
     CachedComposeFrame neural_frame;
     bool have_neural = false;
     if (readCachedComposeFrame(cdir, cache_key, neural_frame)) {
       have_neural = true;
       // Validate 7-ch disk thumb ONLY when BG, FG (if connected), and FGMask (if present) cover full scaled RoDs!
-      const bool bg_full = coversFullRod(bg->getBounds(), bg_rod);
+      const bool bg_full = bg_full_rod;
       const bool fg_conn = (fgClip_ && fgClip_->isConnected());
       const bool fg_full = fg_conn ? (fg != nullptr && coversFullRod(fg->getBounds(), fg_rod)) : true;
       const bool mk_full = mk ? coversFullRod(mk->getBounds(), mk_rod) : true;
@@ -1869,17 +2128,21 @@ class LtxComposePlugin : public OFX::ImageEffect {
             const int x_bu = bg_rod.x1 + x_td;
             const double bx_c = static_cast<double>(x_bu) + 0.5;
             const int ix = static_cast<int>(std::floor(bx_c * rsx));
-            float br, bgc, bb, ba;
-            readImageRgba(bg.get(), ix, iy, br, bgc, bb, ba);
+            float br_raw, bg_raw, bb_raw, ba;
+            readImageRgba(bg.get(), ix, iy, br_raw, bg_raw, bb_raw, ba);
+            float br, bgc, bb;
+            colorSpaceToDisplaySrgb(br_raw, bg_raw, bb_raw, resolved_in_cs, br, bgc, bb);
             float fr = 0.0f, fgc = 0.0f, fb = 0.0f, fa = 0.0f;
             if (fg) {
               double fx_c = 0.0, fy_c = 0.0;
               xform.mapBgToFg(bx_c, by_c, fx_c, fy_c);
+              float fr_raw = 0.0f, fg_raw = 0.0f, fb_raw = 0.0f;
               sampleFgStraightAndAlpha(
                   fg.get(), mk.get(), fb_ptr, fx_c, fy_c, rsx, rsy,
                   xform.is_canonical_identity, fg_is_straight,
                   mask_source, mask_channel, mk_av, invert_mask,
-                  fg_rod, mk_rod, mk_uv, fr, fgc, fb, fa);
+                  fg_rod, mk_rod, mk_uv, fr_raw, fg_raw, fb_raw, fa);
+              colorSpaceToDisplaySrgb(fr_raw, fg_raw, fb_raw, resolved_in_cs, fr, fgc, fb);
             }
             auto logEnc = [](float v) -> float {
               return std::log2(1.0f + clamp01Cmp(v) * 63.0f) / 6.0f;
@@ -1948,16 +2211,20 @@ class LtxComposePlugin : public OFX::ImageEffect {
         for (int px = 0; px < pw; ++px) {
           const double bx_c = bg_rod.x1 + (static_cast<double>(px) + 0.5) * bg_w / pw;
           const int ix = static_cast<int>(std::floor(bx_c * rsx));
-          float br, bgc, bb, ba;
-          readImageRgba(bg.get(), ix, iy, br, bgc, bb, ba);
+          float br_raw, bg_raw, bb_raw, ba;
+          readImageRgba(bg.get(), ix, iy, br_raw, bg_raw, bb_raw, ba);
+          float br, bgc, bb;
+          colorSpaceToDisplaySrgb(br_raw, bg_raw, bb_raw, resolved_in_cs, br, bgc, bb);
           double fx_c = 0.0, fy_c = 0.0;
           xform.mapBgToFg(bx_c, by_c, fx_c, fy_c);
-          float fr, fgc, fb, fa;
+          float fr_raw, fg_raw, fb_raw, fa;
           sampleFgStraightAndAlpha(
               fg.get(), mk.get(), fb_ptr, fx_c, fy_c, rsx, rsy,
               xform.is_canonical_identity, fg_is_straight,
               mask_source, mask_channel, mk_av, invert_mask,
-              fg_rod, mk_rod, mk_uv, fr, fgc, fb, fa);
+              fg_rod, mk_rod, mk_uv, fr_raw, fg_raw, fb_raw, fa);
+          float fr, fgc, fb;
+          colorSpaceToDisplaySrgb(fr_raw, fg_raw, fb_raw, resolved_in_cs, fr, fgc, fb);
           const size_t i3 = (static_cast<size_t>(py) * pw + px) * 3ULL;
           p_bg[i3 + 0] = br; p_bg[i3 + 1] = bgc; p_bg[i3 + 2] = bb;
           p_fg[i3 + 0] = fr; p_fg[i3 + 1] = fgc; p_fg[i3 + 2] = fb;
@@ -2023,12 +2290,14 @@ class LtxComposePlugin : public OFX::ImageEffect {
             const double bx_c = (static_cast<double>(wx) + 0.5) / rsx;
             double fx_c = 0.0, fy_c = 0.0;
             xform.mapBgToFg(bx_c, by_c, fx_c, fy_c);
-            float fr, fgc, fb, fa;
+            float fr_raw, fg_raw, fb_raw, fa;
             sampleFgStraightAndAlpha(
                 fg.get(), mk.get(), fb_ptr, fx_c, fy_c, rsx, rsy,
                 xform.is_canonical_identity, fg_is_straight,
                 mask_source, mask_channel, mk_av, invert_mask,
-                fg_rod, mk_rod, mk_uv, fr, fgc, fb, fa);
+                fg_rod, mk_rod, mk_uv, fr_raw, fg_raw, fb_raw, fa);
+            float fr, fgc, fb;
+            colorSpaceToDisplaySrgb(fr_raw, fg_raw, fb_raw, resolved_in_cs, fr, fgc, fb);
             const size_t i4 = (static_cast<size_t>(ay) * aw + ax) * 4ULL;
             fg_pm[i4 + 0] = fr * fa;
             fg_pm[i4 + 1] = fgc * fa;
@@ -2109,6 +2378,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
     proc.output_mode = output_mode;
     proc.view_mode = view_mode;
     proc.wipe_pos = clamp01Cmp(static_cast<float>(getDbl(pWipePos_)));
+    proc.resolved_in_cs = resolved_in_cs;
+    proc.resolved_out_cs = resolved_out_cs;
     proc.badge_matte = badge_matte.empty() ? nullptr : &badge_matte;
     proc.badge_w = badge_w;
     proc.badge_h = badge_h;
@@ -2125,6 +2396,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
   OFX::DoubleParam* pHarmStrength_ = nullptr;
   OFX::ChoiceParam* pQuality_ = nullptr;
   OFX::ChoiceParam* pWorkScale_ = nullptr;
+  OFX::ChoiceParam* pInputCs_ = nullptr;
+  OFX::ChoiceParam* pOutputCs_ = nullptr;
   OFX::StringParam* pLightingHint_ = nullptr;
   OFX::BooleanParam* pAutoEnhance_ = nullptr;
   OFX::StringParam* pEnhancedPrompt_ = nullptr;
@@ -2179,7 +2452,13 @@ class LtxComposePlugin : public OFX::ImageEffect {
   OFX::IntParam* pRefreshTick_ = nullptr;
   OFX::BooleanParam* pEnhancedUserEdited_ = nullptr;
   OFX::StringParam* pEnhancedHintSig_ = nullptr;
-  bool inChangedParam_ = false;
+  OFX::IntParam* pDetectedInCs_ = nullptr;
+  std::atomic<bool> inChangedParam_{false};
+  std::mutex tickMu_;
+  std::mutex watchMu_;
+  std::condition_variable watchCv_;
+  bool watchStop_ = false;
+  std::thread watcher_;
 };
 
 // ---------------------------------------------------------------------------
@@ -2305,6 +2584,8 @@ class LtxComposePluginFactory : public OFX::PluginFactoryHelper<LtxComposePlugin
     addDbl(kPHarmStrength, "Relight / Harmonize Strength", 0.0, 1.0, 0.0, 1.0, 0.55, g1, false);
     addChoice(kPQuality, "Speed / Quality", kQualityNames, 3, 0, g1);
     addChoice(kPWorkScale, "Working Scale", kScaleNames, 3, 0, g1);
+    addChoice(kPInputCs, "Input Color Space", inputColorSpaceNames(), kNumColorSpaces, 0, g1);
+    addChoice(kPOutputCs, "Output Color Space", outputColorSpaceNames(), kNumColorSpaces, 0, g1);
     {
       OFX::StringParamDescriptor* p = desc.defineStringParam(kPLightingHint);
       p->setLabel("Lighting Hint (Optional)");
@@ -2453,6 +2734,13 @@ class LtxComposePluginFactory : public OFX::PluginFactoryHelper<LtxComposePlugin
       p->setIsSecret(true);
       p->setDefault(0);
       p->setAnimates(false);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPDetectedInCs);
+      p->setIsSecret(true);
+      p->setDefault(0);
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
     }
   }
 

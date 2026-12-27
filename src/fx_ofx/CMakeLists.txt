@@ -6,7 +6,7 @@ if(NOT FX_BUNDLE_DIR)
   set(FX_BUNDLE_DIR "${CMAKE_BINARY_DIR}/${FX_BUNDLE_NAME}.ofx.bundle")
 endif()
 
-set(LTXFX_VERSION "1.0.0" CACHE STRING "LTX-FX plugin version")
+set(LTXFX_VERSION "1.1.0")
 string(REPLACE "." ";" _fx_ver_parts "${LTXFX_VERSION}")
 list(GET _fx_ver_parts 0 LTXFX_VERSION_MAJOR)
 list(GET _fx_ver_parts 1 LTXFX_VERSION_MINOR)
@@ -74,6 +74,21 @@ file(WRITE "${FX_BUNDLE_DIR}/Contents/Info.plist"
 </plist>
 ")
 
+set(_FX_PROGRESS_BIN "${FX_BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR}/ltxfx_progress")
+set(_FX_SWIFT_TARGET "arm64-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}")
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(_FX_SWIFT_TARGET "arm64-apple-macosx15.0")
+endif()
+add_custom_command(
+  OUTPUT "${_FX_PROGRESS_BIN}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${FX_BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR}"
+  COMMAND /usr/bin/xcrun swiftc -O -target "${_FX_SWIFT_TARGET}"
+          -o "${_FX_PROGRESS_BIN}"
+          "${CMAKE_SOURCE_DIR}/fx_worker/ltxfx_worker/mac_progress.swift"
+  DEPENDS "${CMAKE_SOURCE_DIR}/fx_worker/ltxfx_worker/mac_progress.swift"
+  COMMENT "Building LTX-FX native progress bar helper (${_FX_SWIFT_TARGET})"
+)
+
 add_custom_target(fx_bundle_resources ALL
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${FX_BUNDLE_DIR}/Contents/Resources"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${FX_BUNDLE_DIR}/Contents/Resources/worker"
@@ -89,7 +104,7 @@ add_custom_target(fx_bundle_resources ALL
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_SOURCE_DIR}/ofx/resources/com.creativevideotips.ltx.alphagen.png"
           "${FX_BUNDLE_DIR}/Contents/Resources/com.creativevideotips.ltx.fx.png"
-  DEPENDS ${FX_BUNDLE_NAME}
+  DEPENDS ${FX_BUNDLE_NAME} "${_FX_PROGRESS_BIN}"
 )
 
 # C++14 OFX Unit Tests

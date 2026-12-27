@@ -6,7 +6,7 @@ if(NOT COMPOSE_BUNDLE_DIR)
   set(COMPOSE_BUNDLE_DIR "${CMAKE_BINARY_DIR}/${COMPOSE_BUNDLE_NAME}.ofx.bundle")
 endif()
 
-set(LTXCOMPOSE_VERSION "1.0.0" CACHE STRING "LTX-Compose plugin version")
+set(LTXCOMPOSE_VERSION "1.1.0")
 string(REPLACE "." ";" _cmp_ver_parts "${LTXCOMPOSE_VERSION}")
 list(GET _cmp_ver_parts 0 LTXCOMPOSE_VERSION_MAJOR)
 list(GET _cmp_ver_parts 1 LTXCOMPOSE_VERSION_MINOR)
@@ -74,6 +74,21 @@ file(WRITE "${COMPOSE_BUNDLE_DIR}/Contents/Info.plist"
 </plist>
 ")
 
+set(_CMP_PROGRESS_BIN "${COMPOSE_BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR}/ltxcompose_progress")
+set(_CMP_SWIFT_TARGET "arm64-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}")
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(_CMP_SWIFT_TARGET "arm64-apple-macosx15.0")
+endif()
+add_custom_command(
+  OUTPUT "${_CMP_PROGRESS_BIN}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${COMPOSE_BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR}"
+  COMMAND /usr/bin/xcrun swiftc -O -target "${_CMP_SWIFT_TARGET}"
+          -o "${_CMP_PROGRESS_BIN}"
+          "${CMAKE_SOURCE_DIR}/compose_worker/ltxcompose_worker/mac_progress.swift"
+  DEPENDS "${CMAKE_SOURCE_DIR}/compose_worker/ltxcompose_worker/mac_progress.swift"
+  COMMENT "Building LTX-Compose native progress bar helper (${_CMP_SWIFT_TARGET})"
+)
+
 add_custom_target(compose_bundle_resources ALL
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${COMPOSE_BUNDLE_DIR}/Contents/Resources"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${COMPOSE_BUNDLE_DIR}/Contents/Resources/worker"
@@ -89,7 +104,7 @@ add_custom_target(compose_bundle_resources ALL
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_SOURCE_DIR}/ofx/resources/com.creativevideotips.ltx.alphagen.png"
           "${COMPOSE_BUNDLE_DIR}/Contents/Resources/com.creativevideotips.ltx.compose.png"
-  DEPENDS ${COMPOSE_BUNDLE_NAME}
+  DEPENDS ${COMPOSE_BUNDLE_NAME} "${_CMP_PROGRESS_BIN}"
 )
 
 # C++14 OFX Unit Tests

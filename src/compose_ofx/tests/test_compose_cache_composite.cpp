@@ -2,11 +2,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
 
 #include "compose_cache.h"
+#include "compose_color.h"
 #include "compose_harmonizer.h"
 #include "compose_transport.h"
 
@@ -135,12 +137,56 @@ static void testLtxcStreamWriter() {
   ::unlink(p.c_str());
 }
 
+static void testColorSpaceRoundTripAndAutoDetect() {
+  const float samples[5][3] = {
+      {0.0f, 0.0f, 0.0f},
+      {0.18f, 0.18f, 0.18f},
+      {0.68f, 0.44f, 0.21f},
+      {0.999f, 0.995f, 0.990f},
+      {1.0f, 1.0f, 1.0f},
+  };
+  for (int cs = kCsSrgbDisplay; cs < kNumColorSpaces; ++cs) {
+    for (int i = 0; i < 5; ++i) {
+      float er, eg, eb, dr, dg, db;
+      displaySrgbToColorSpace(samples[i][0], samples[i][1], samples[i][2], cs, er, eg, eb);
+      colorSpaceToDisplaySrgb(er, eg, eb, cs, dr, dg, db);
+      assert(std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db));
+      assert(std::abs(dr - samples[i][0]) < 1e-4f);
+      assert(std::abs(dg - samples[i][1]) < 1e-4f);
+      assert(std::abs(db - samples[i][2]) < 1e-4f);
+    }
+  }
+  // Zero highlight blowup at sRGB=1.0 (must map cleanly to 1.0 linear!)
+  float lr, lg, lb;
+  displaySrgbToColorSpace(1.0f, 0.999f, 0.0f, kCsRec709Linear, lr, lg, lb);
+  assert(std::abs(lr - 1.0f) < 1e-5f && lg > 0.995f && lg < 1.0f && lb == 0.0f);
+
+  // NaN / +-Inf safety across all color spaces
+  const float inf = std::numeric_limits<float>::infinity();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  for (int cs = kCsSrgbDisplay; cs < kNumColorSpaces; ++cs) {
+    float dr, dg, db;
+    colorSpaceToDisplaySrgb(qnan, inf, -inf, cs, dr, dg, db);
+    assert(std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db));
+    assert(dr >= 0.0f && dr <= 1.0f && dg >= 0.0f && dg <= 1.0f && db >= 0.0f && db <= 1.0f);
+  }
+
+  // Auto-detect Fusion Linear vs dark night sRGB vs broadcast super-white (1.08) vs +Inf!
+  assert(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f) == kCsRec709Linear);
+  assert(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f) == kCsRec709Linear);
+  assert(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f) == kCsSrgbDisplay);
+  assert(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f) == kCsSrgbDisplay);
+}
+
 int main() {
   testComposeTransform();
   testProxyStage1AndBottomUpHalo();
   testUnmixHarmonizedFg();
   testSparseFgThumbAndCache();
   testLtxcStreamWriter();
+  testColorSpaceRoundTripAndAutoDetect();
   std::cout << "compose_test_cache_composite: PASS\n";
   return 0;
 }

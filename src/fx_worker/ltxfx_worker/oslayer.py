@@ -72,6 +72,12 @@ class ProgressWindow:
 
 
 def _mac_progress_helper() -> str:
+    # Prefer pre-compiled bundle binary (0ms instant startup inside Resolve without xcrun/swiftc!)
+    here = Path(__file__).resolve()
+    if len(here.parents) > 3:
+        bundled = here.parents[3] / "MacOS" / "ltxfx_progress"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_progress.swift")
     if not os.path.isfile(src):
         return ""

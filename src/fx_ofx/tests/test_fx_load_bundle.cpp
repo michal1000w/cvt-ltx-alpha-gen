@@ -35,6 +35,11 @@ int main(int argc, char** argv) {
     ::dlclose(handle);
     return 1;
   }
+  if (p->pluginVersionMajor != 1 || p->pluginVersionMinor < 1) {
+    std::cerr << "Expected v1.1+, got v" << p->pluginVersionMajor << "." << p->pluginVersionMinor << "\n";
+    ::dlclose(handle);
+    return 1;
+  }
   std::cout << "fx_test_load_bundle: PASS (" << p->pluginIdentifier << " v"
             << p->pluginVersionMajor << "." << p->pluginVersionMinor << ")\n";
   ::dlclose(handle);

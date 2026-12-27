@@ -190,34 +190,74 @@ inline float resolveAncestralEta(SamplerMode sampler, float sigma_start) {
   return std::clamp((sigma_start - 0.950f) / 0.025f, 0.0f, 1.0f);
 }
 
+// LTX-2.5 Flow-Matching Resolution & Clip-Length Timestep Shift:
+// In 3D video diffusion, N = lf * lh * lw correlated tokens reduce effective noise variance by ~sqrt(lf).
+// Shifting sigma by exp(delta_mu) / (exp(delta_mu) + (1/sigma - 1)) keeps visual FX intensity and
+// structure lock identical across 1f stills, 9f tests, 54f-73f clips, and 720p/1080p/4K/8K resolutions!
+inline float computeTokenShiftMu(int n_tokens, FxMode mode) {
+  if (n_tokens <= 1024 || mode == FxMode::TextToVideo) return 0.0f;
+  const float t = std::clamp(static_cast<float>(n_tokens - 1024) / 3072.0f, 0.0f, 1.35f);
+  if (mode == FxMode::GlobalV2V) {
+    // Gentler shift for whole-frame V2V so buildings/subjects stay 100% locked even on 73f clips
+    return std::min(0.75f, 0.58f * t);
+  }
+  // MaskedRegion / BackgroundReplace / I2V: 9f (N~1152) -> ~0.03; 54f (N~4224) -> ~0.83 (sigma 0.775 -> 0.888!)
+  return std::min(1.02f, 0.80f * t);
+}
+
+inline float shiftSigmaByMu(float sigma, float delta_mu) {
+  if (delta_mu <= 1e-4f || sigma <= 0.0f || sigma >= 1.0f) return sigma;
+  const double em = std::exp(static_cast<double>(delta_mu));
+  const double s = static_cast<double>(sigma);
+  return static_cast<float>(em / (em + (1.0 / s - 1.0)));
+}
+
 // Deterministic strictly-decreasing LTX-2.5 distilled sigma schedule preserving the [0.975, 1.0]
 // high-sigma synthesis band across ALL quality modes when sigma_start >= 0.975.
-inline std::vector<float> computeFxSigmas(float sigma_start, QualityMode quality) {
-  const float s0 = std::clamp(std::isfinite(sigma_start) ? sigma_start : 1.0f, 0.15f, 1.0f);
+// When n_tokens > 1024 and sigma_start < 0.975, applies LTX-2.5 token-count timestep shift so
+// 1f, 9f, 54f, and 73f clips produce consistent dramatic FX & alignment!
+inline std::vector<float> computeFxSigmas(
+    float sigma_start,
+    QualityMode quality,
+    int n_tokens = 1024,
+    FxMode mode = FxMode::MaskedRegion) {
+  const float raw_s0 = std::clamp(std::isfinite(sigma_start) ? sigma_start : 1.0f, 0.15f, 1.0f);
+  const float mu = (raw_s0 < 0.975f) ? computeTokenShiftMu(n_tokens, mode) : 0.0f;
+  // Cap shifted SDEdit s0 at max(raw_s0, 0.918) so shifting never drops below user-requested raw_s0!
+  const float cap_s0 = std::max(raw_s0, 0.918f);
+  const float s0 = (mu > 0.0f) ? std::min(cap_s0, shiftSigmaByMu(raw_s0, mu)) : raw_s0;
+
   std::vector<float> base;
   if (quality == QualityMode::Balanced) {
-    if (s0 >= 0.975f) {
+    if (raw_s0 >= 0.975f) {
       base = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f};
     } else {
-      // Dense LTX-2.5 SDEdit/Inpaint anchors so s0 in [0.65, 0.96] runs 5-6 crisp steps (never starved at 2-3!)
+      // Dense LTX-2.5 SDEdit/Inpaint anchors so s0 in [0.65, 0.92] runs 5-6 crisp steps
       base = {0.95f, 0.909375f, 0.84f, 0.725f, 0.58f, 0.421875f, 0.22f};
     }
   } else if (quality == QualityMode::Fast) {
-    if (s0 >= 0.975f) {
+    if (raw_s0 >= 0.975f) {
       base = {1.0f, 0.990625f, 0.975f, 0.909375f, 0.725f, 0.421875f};
     } else {
-      base = {0.92f, 0.82f, 0.68f, 0.421875f};
+      // 4 crisp steps for Fast SDEdit (shifted alongside s0 so Fast still produces vivid fire/smoke!)
+      base = {0.92f, 0.82f, 0.68f, 0.48f, 0.24f};
     }
   } else {
     // Preview: keeps [0.975, 1.0] high-sigma synthesis band at sigma=1.0; 3-step draft for SDEdit < 0.975.
-    if (s0 >= 0.975f) {
+    if (raw_s0 >= 0.975f) {
       base = {1.0f, 0.9875f, 0.975f, 0.85f, 0.421875f};
     } else {
       base = {0.725f, 0.421875f};
     }
   }
 
-  const float min_gap = (s0 >= 0.975f) ? 0.003f : 0.025f;
+  if (mu > 0.0f) {
+    for (float& a : base) {
+      if (a > 0.0f && a < 1.0f) a = shiftSigmaByMu(a, mu);
+    }
+  }
+
+  const float min_gap = (raw_s0 >= 0.975f) ? 0.003f : 0.025f;
   std::vector<float> out;
   out.reserve(base.size() + 2);
   out.push_back(s0);

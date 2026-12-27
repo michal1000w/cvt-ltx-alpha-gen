@@ -198,20 +198,17 @@ void boxFeatherMask2Pass(
   }
 }
 
-// Compute Adaptive ROI-Context Zoom box around active GuideMask union across chunk frames.
-// Avoids even-dim clamping on native ROI dims (zero 1px strip on odd inputs) and guards against
-// giant-ROI zoom-out (>= 62% of frame) and ultra-panoramic aspect ratios (> 3.5:1 -> DiffVAE safe).
-AdaptiveRoiResult computeAdaptiveMaskRoi(
+// Helper: accumulate active mask bounds into [min_x, max_x, min_y, max_y]
+void accumulateMaskBounds(
     const std::vector<float>& mask_fhw,
     int F,
     int orig_h,
     int orig_w,
     bool invert_mask,
-    int guide_expand_px) {
-  AdaptiveRoiResult res{};
-  if (orig_w < 64 || orig_h < 64 || F <= 0) return res;
-
-  int min_x = orig_w, min_y = orig_h, max_x = -1, max_y = -1;
+    int& min_x,
+    int& max_x,
+    int& min_y,
+    int& max_y) {
   const size_t frame_px = static_cast<size_t>(orig_h) * static_cast<size_t>(orig_w);
   for (int f = 0; f < F; ++f) {
     const float* m = mask_fhw.data() + static_cast<size_t>(f) * frame_px;
@@ -231,7 +228,18 @@ AdaptiveRoiResult computeAdaptiveMaskRoi(
       }
     }
   }
-  if (max_x < min_x || max_y < min_y) {
+}
+
+AdaptiveRoiResult buildAdaptiveRoiFromBounds(
+    int min_x,
+    int max_x,
+    int min_y,
+    int max_y,
+    int orig_h,
+    int orig_w,
+    int guide_expand_px) {
+  AdaptiveRoiResult res{};
+  if (orig_w < 64 || orig_h < 64 || max_x < min_x || max_y < min_y) {
     return res;
   }
 
@@ -254,10 +262,11 @@ AdaptiveRoiResult computeAdaptiveMaskRoi(
     return res;
   }
 
-  // 1.95x context box with healthy minimum side so LTX-2.5 sees rich surrounding context
-  const int min_side = std::min(std::min(orig_w, orig_h), std::max(320, std::max(orig_w, orig_h) / 3));
-  int rw = std::clamp(std::max(min_side, static_cast<int>(std::lround(bw * 1.95))), 64, orig_w);
-  int rh = std::clamp(std::max(min_side, static_cast<int>(std::lround(bh * 1.95))), 64, orig_h);
+  // 1.55x context box with healthy minimum side so LTX-2.5 sees rich surrounding context
+  // while tightly zooming small/medium masks for maximum latent density & speed!
+  const int min_side = std::min(std::min(orig_w, orig_h), std::max(288, std::min(orig_w, orig_h) / 2));
+  int rw = std::clamp(std::max(min_side, static_cast<int>(std::lround(bw * 1.55))), 64, orig_w);
+  int rh = std::clamp(std::max(min_side, static_cast<int>(std::lround(bh * 1.55))), 64, orig_h);
   // Prevent extreme skinny aspect ratios inside the zoomed ROI
   if (rw > rh * 2 + rh / 2) rh = std::min(orig_h, std::max(rh, rw / 2));
   if (rh > rw * 2 + rw / 2) rw = std::min(orig_w, std::max(rw, rh / 2));
@@ -277,6 +286,22 @@ AdaptiveRoiResult computeAdaptiveMaskRoi(
   res.use_roi_zoom = true;
   res.box = RoiBox{rx0, ry0, rx0 + rw, ry0 + rh};
   return res;
+}
+
+// Compute Adaptive ROI-Context Zoom box around active GuideMask union across chunk frames.
+// Avoids even-dim clamping on native ROI dims (zero 1px strip on odd inputs) and guards against
+// giant-ROI zoom-out (>= 62% of frame) and ultra-panoramic aspect ratios (> 3.5:1 -> DiffVAE safe).
+AdaptiveRoiResult computeAdaptiveMaskRoi(
+    const std::vector<float>& mask_fhw,
+    int F,
+    int orig_h,
+    int orig_w,
+    bool invert_mask,
+    int guide_expand_px) {
+  if (orig_w < 64 || orig_h < 64 || F <= 0) return AdaptiveRoiResult{};
+  int min_x = orig_w, min_y = orig_h, max_x = -1, max_y = -1;
+  accumulateMaskBounds(mask_fhw, F, orig_h, orig_w, invert_mask, min_x, max_x, min_y, max_y);
+  return buildAdaptiveRoiFromBounds(min_x, max_x, min_y, max_y, orig_h, orig_w, guide_expand_px);
 }
 
 // Compute fast, crisp working resolution for an Adaptive ROI crop:
@@ -509,30 +534,57 @@ std::vector<FxChunkReport> FxEngine::runJob(
   const int lh = sp.pad_h / 32;
   const int lw = sp.pad_w / 32;
 
-  const std::vector<float> sigmas = computeFxSigmas(sigma_start, req.quality);
-  const float eta = resolveAncestralEta(req.sampler, sigma_start);
   const mx::Dtype enc_dtype = (req.vae_precision == VaePrecision::ExactFp32) ? mx::float32 : mx::bfloat16;
+  const int scaled_expand_px = static_cast<int>(std::lround(
+      static_cast<double>(req.guide_expand_px) * static_cast<double>(work_w) / std::max(1.0, static_cast<double>(orig_w))));
+  const bool effective_invert = (req.mode == FxMode::BackgroundReplace) ^ req.invert_guide_mask;
+
+  // Compute clip-wide union ROI once for multi-chunk MaskedRegion jobs so every chunk uses the EXACT
+  // same ROI box, token-shifted sigma schedule, feather radius, and ROI-vs-Full-Frame path (zero seam drift!).
+  bool has_clip_union_roi = false;
+  AdaptiveRoiResult clip_union_roi{};
+  if (req.mode == FxMode::MaskedRegion && req.chunks.size() > 1 &&
+      !config_.disable_min_floor_for_test && orig_w >= 256 && orig_h >= 256 && hdr.channels == 4) {
+    int u_min_x = orig_w, u_min_y = orig_h, u_max_x = -1, u_max_y = -1;
+    for (const auto& ch : req.chunks) {
+      SplitFrameChunk mchunk = readLtxfChunkSplit(req.input_path, ch.start, ch.length, /*need_rgb=*/false, /*need_mask=*/true);
+      if (mchunk.has_mask && !mchunk.mask.empty()) {
+        accumulateMaskBounds(mchunk.mask, ch.length, orig_h, orig_w, effective_invert, u_min_x, u_max_x, u_min_y, u_max_y);
+      }
+    }
+    clip_union_roi = buildAdaptiveRoiFromBounds(u_min_x, u_max_x, u_min_y, u_max_y, orig_h, orig_w, req.guide_expand_px);
+    has_clip_union_roi = true;
+  }
+
+  // Estimate representative first-chunk shifted sigma0 for causal continuation gating & start log
+  const int first_lf = req.chunks.empty() ? 1 : (1 + (computeTemporalPad(req.chunks[0].length) - 1) / 8);
+  int rep_tokens = first_lf * lh * lw;
+  if (has_clip_union_roi && clip_union_roi.use_roi_zoom && clip_union_roi.box.valid()) {
+    const auto [rwh, rww] = computeRoiWorkingResolution(clip_union_roi.box.h(), clip_union_roi.box.w(), orig_h, orig_w);
+    const SpatialPadInfo rsp = computeSpatialPad(rwh, rww, 32);
+    rep_tokens = first_lf * (rsp.pad_h / 32) * (rsp.pad_w / 32);
+  }
+  const std::vector<float> rep_sigmas = computeFxSigmas(sigma_start, req.quality, rep_tokens, req.mode);
+  const float rep_s0 = rep_sigmas.front();
+  const float rep_eta = resolveAncestralEta(req.sampler, rep_s0);
 
   // Determine whether causal 2-latent-frame continuation should chain chunk k-1 -> chunk k
   const bool want_causal_cont =
       (req.mode == FxMode::TextToVideo) ||
       (req.mode == FxMode::FirstFrameI2V) ||
       ((req.mode == FxMode::MaskedRegion || req.mode == FxMode::BackgroundReplace) &&
-       (req.full_synth_in_mask || sigma_start >= 0.90f)) ||
-      (req.mode == FxMode::GlobalV2V && sigma_start >= 0.90f);
-
-  const int scaled_expand_px = static_cast<int>(std::lround(
-      static_cast<double>(req.guide_expand_px) * static_cast<double>(work_w) / std::max(1.0, static_cast<double>(orig_w))));
-  const bool effective_invert = (req.mode == FxMode::BackgroundReplace) ^ req.invert_guide_mask;
+       (req.full_synth_in_mask || rep_s0 >= 0.88f)) ||
+      (req.mode == FxMode::GlobalV2V && rep_s0 >= 0.88f);
 
   {
     std::ostringstream os;
     os << "LTX-FX start: mode=" << fxModeName(req.mode)
        << " input=" << orig_w << "x" << orig_h << " (" << hdr.frames << "f)"
        << " work=" << work_w << "x" << work_h << " (pad " << sp.pad_w << "x" << sp.pad_h << ")"
-       << " sigma0=" << fmt2(sigma_start) << " steps=" << (sigmas.size() - 1)
+       << " base_s0=" << fmt2(sigma_start) << " rep_s0=" << fmt2(rep_s0)
+       << " steps=" << (rep_sigmas.size() - 1)
        << " apg=" << fmt2(want_uncond ? eff_guidance : 1.0f)
-       << " eta=" << fmt2(eta) << " chunks=" << req.chunks.size();
+       << " eta=" << fmt2(rep_eta) << " chunks=" << req.chunks.size();
     safeEmit(emit, "info", os.str());
   }
 
@@ -603,9 +655,9 @@ std::vector<FxChunkReport> FxEngine::runJob(
     // -----------------------------------------------------------------------
     if (req.mode == FxMode::MaskedRegion && !config_.disable_min_floor_for_test &&
         orig_w >= 256 && orig_h >= 256 && chunk_data.has_mask && !chunk_data.mask.empty()) {
-      const AdaptiveRoiResult roi_info = computeAdaptiveMaskRoi(
+      const AdaptiveRoiResult chunk_roi = computeAdaptiveMaskRoi(
           chunk_data.mask, ch.length, orig_h, orig_w, effective_invert, req.guide_expand_px);
-      if (!roi_info.has_active) {
+      if (!chunk_roi.has_active) {
         writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, chunk_data.rgb.data());
         savePrevOverlapNative(chunk_data.rgb.data(), ch.length, ci);
         rep.skipped_empty_mask = true;
@@ -615,6 +667,8 @@ std::vector<FxChunkReport> FxEngine::runJob(
         safeEmit(emit, "chunk_done", std::to_string(ci) + " " + rep.output_path);
         continue;
       }
+      // Use clip-wide union ROI across multi-chunk clips so ROI box, tokens, sigma shift & feather stay 100% constant!
+      const AdaptiveRoiResult& roi_info = has_clip_union_roi ? clip_union_roi : chunk_roi;
 
       if (roi_info.use_roi_zoom && roi_info.box.valid()) {
         const RoiBox& roi = roi_info.box;
@@ -716,15 +770,25 @@ std::vector<FxChunkReport> FxEngine::runJob(
         rep.encode_sec = elapsedSec(t_enc0);
         mx::clear_cache();
 
-        // 4. Native Single-Stream LTX-2.5 DiT + Fused Metal APG inside zoomed ROI
+        // 4. Native Single-Stream LTX-2.5 DiT + Fused Metal APG inside zoomed ROI (with token-count timestep shift!)
+        const int roi_tokens = lf * roi_lh * roi_lw;
+        const std::vector<float> roi_sigmas = computeFxSigmas(sigma_start, req.quality, roi_tokens, req.mode);
+        const float roi_eta = resolveAncestralEta(req.sampler, roi_sigmas.front());
+        {
+          std::ostringstream os;
+          os << "chunk " << (ci + 1) << "/" << req.chunks.size()
+             << " ROI schedule: tokens=" << roi_tokens << " sigma0=" << fmt2(roi_sigmas.front())
+             << " steps=" << (roi_sigmas.size() - 1) << " apg=" << fmt2(want_uncond ? eff_guidance : 1.0f);
+          safeEmit(emit, "info", os.str());
+        }
         const auto t_dit0 = std::chrono::steady_clock::now();
         const uint64_t chunk_seed = req.seed + static_cast<uint64_t>(ci) * 131ULL;
         auto [out_latent, used_md] = dit_.denoise(
             clean_latent,
             bin_mask_5d,
             prompt_embeds_,
-            sigmas,
-            eta,
+            roi_sigmas,
+            roi_eta,
             req.fps,
             chunk_seed,
             [&](int step, int total_steps) {
@@ -1016,14 +1080,24 @@ std::vector<FxChunkReport> FxEngine::runJob(
     mx::clear_cache();
 
     // 4. Native Single-Stream Per-Token Binary Masked LTX-2.5 DiT Denoising + Fused Metal APG
+    const int chunk_tokens = lf * lh * lw;
+    const std::vector<float> chunk_sigmas = computeFxSigmas(sigma_start, req.quality, chunk_tokens, req.mode);
+    const float chunk_eta = resolveAncestralEta(req.sampler, chunk_sigmas.front());
+    {
+      std::ostringstream os;
+      os << "chunk " << (ci + 1) << "/" << req.chunks.size()
+         << " Full-Frame schedule: tokens=" << chunk_tokens << " sigma0=" << fmt2(chunk_sigmas.front())
+         << " steps=" << (chunk_sigmas.size() - 1) << " apg=" << fmt2(want_uncond ? eff_guidance : 1.0f);
+      safeEmit(emit, "info", os.str());
+    }
     const auto t_dit0 = std::chrono::steady_clock::now();
     const uint64_t chunk_seed = req.seed + static_cast<uint64_t>(ci) * 131ULL;
     auto [out_latent, used_md] = dit_.denoise(
         clean_latent,
         bin_mask_5d,
         prompt_embeds_,
-        sigmas,
-        eta,
+        chunk_sigmas,
+        chunk_eta,
         req.fps,
         chunk_seed,
         [&](int step, int total_steps) {

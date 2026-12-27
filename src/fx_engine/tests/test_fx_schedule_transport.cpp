@@ -68,6 +68,36 @@ int main() {
     CHECK(sp.back() == 0.0f);
     for (size_t i = 0; i + 1 < sp.size(); ++i) CHECK(sp[i] > sp[i + 1]);
   }
+  // Token-count timestep shift: 9f (N=1024) stays unshifted; 54f (N=4224) shifts 0.775 -> ~0.888 (< 0.92 cap!)
+  {
+    auto sp9 = computeFxSigmas(0.775f, QualityMode::Balanced, 1024, FxMode::MaskedRegion);
+    auto sp54 = computeFxSigmas(0.775f, QualityMode::Balanced, 4224, FxMode::MaskedRegion);
+    auto sp73 = computeFxSigmas(0.775f, QualityMode::Fast, 5280, FxMode::MaskedRegion);
+    CHECK(std::abs(sp9.front() - 0.775f) < 1e-5f);
+    CHECK(sp54.front() > 0.875f && sp54.front() < 0.905f);
+    CHECK(sp73.front() <= 0.9181f && sp73.size() >= 5);  // Fast runs >= 4 crisp shifted steps!
+    for (size_t i = 0; i + 1 < sp54.size(); ++i) CHECK(sp54[i] > sp54[i + 1]);
+    for (size_t i = 0; i + 1 < sp73.size(); ++i) CHECK(sp73[i] > sp73[i + 1]);
+    auto g54 = computeFxSigmas(0.725f, QualityMode::Balanced, 7200, FxMode::GlobalV2V);
+    CHECK(g54.front() > 0.82f && g54.front() < 0.87f);
+    // Regression guard: shifting at n_tokens=1025 must NEVER drop s0 below user-requested raw_s0=0.95!
+    auto hi1024 = computeFxSigmas(0.95f, QualityMode::Balanced, 1024, FxMode::MaskedRegion);
+    auto hi1025 = computeFxSigmas(0.95f, QualityMode::Balanced, 1025, FxMode::MaskedRegion);
+    CHECK(hi1025.front() >= hi1024.front() - 1e-6f);
+    // Edge-case sweep across all modes, qualities, and extreme token counts (0, 1025, 80000)
+    for (FxMode m : {FxMode::MaskedRegion, FxMode::BackgroundReplace, FxMode::GlobalV2V, FxMode::FirstFrameI2V, FxMode::TextToVideo}) {
+      for (QualityMode q : {QualityMode::Balanced, QualityMode::Fast, QualityMode::Preview}) {
+        for (int nt : {0, 1025, 80000}) {
+          for (float s : {0.15f, 0.775f, 0.95f, 1.0f}) {
+            auto sv = computeFxSigmas(s, q, nt, m);
+            CHECK(sv.size() >= 2 && sv.back() == 0.0f);
+            CHECK(sv.front() >= s - 1e-5f && sv.front() <= 1.0f);
+            for (size_t i = 0; i + 1 < sv.size(); ++i) CHECK(std::isfinite(sv[i]) && sv[i] > sv[i + 1]);
+          }
+        }
+      }
+    }
+  }
 
   // 3. Smooth Auto ancestral eta ramp
   CHECK(resolveAncestralEta(SamplerMode::Auto, 1.0f) == 1.0f);

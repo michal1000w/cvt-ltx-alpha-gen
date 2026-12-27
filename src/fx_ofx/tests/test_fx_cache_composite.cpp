@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "fx_cache.h"
+#include "fx_color.h"
 #include "fx_compositor.h"
 #include "fx_transport.h"
 
@@ -110,6 +111,61 @@ int main() {
     CHECK(fxThumbsMatch(t_in, t_changed, false));
 
     purgeFxFrameCache(root, true);
+  }
+
+  // 6. Bidirectional Color Space Engine round-trip (all 6 concrete CS + boundary/NaN/Inf + Auto-Detect)
+  {
+    const float test_rgb[5][3] = {
+        {0.0f, 0.0f, 0.0f},
+        {0.18f, 0.18f, 0.18f},
+        {0.72f, 0.41f, 0.19f},
+        {0.999f, 0.995f, 0.990f},
+        {1.0f, 1.0f, 1.0f},
+    };
+    for (int cs = kCsSrgbDisplay; cs < kNumColorSpaces; ++cs) {
+      for (int i = 0; i < 5; ++i) {
+        float enc_r, enc_g, enc_b, dec_r, dec_g, dec_b;
+        displaySrgbToColorSpace(test_rgb[i][0], test_rgb[i][1], test_rgb[i][2], cs, enc_r, enc_g, enc_b);
+        colorSpaceToDisplaySrgb(enc_r, enc_g, enc_b, cs, dec_r, dec_g, dec_b);
+        CHECK(std::isfinite(dec_r) && std::isfinite(dec_g) && std::isfinite(dec_b));
+        CHECK(std::abs(dec_r - test_rgb[i][0]) < 1e-4f);
+        CHECK(std::abs(dec_g - test_rgb[i][1]) < 1e-4f);
+        CHECK(std::abs(dec_b - test_rgb[i][2]) < 1e-4f);
+      }
+    }
+    // Zero highlight singularity at sRGB=1.0 (must map to 1.0 linear, NEVER 23.35x firefly!)
+    float lr, lg, lb;
+    displaySrgbToColorSpace(1.0f, 0.999f, 0.0f, kCsRec709Linear, lr, lg, lb);
+    CHECK(std::abs(lr - 1.0f) < 1e-5f && lg > 0.995f && lg < 1.0f && lb == 0.0f);
+
+    // NaN / +-Inf / negative input safety across all color spaces
+    const float inf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int cs = kCsSrgbDisplay; cs < kNumColorSpaces; ++cs) {
+      float dr, dg, db;
+      colorSpaceToDisplaySrgb(qnan, inf, -inf, cs, dr, dg, db);
+      CHECK(std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db));
+      CHECK(dr >= 0.0f && dr <= 1.0f && dg >= 0.0f && dg <= 1.0f && db >= 0.0f && db <= 1.0f);
+    }
+
+    // Matrix orthogonality: Rec709->AP1->Rec709 and Rec709->DWG->Rec709 == Identity
+    {
+      float ar, ag, ab, rr, rg, rb;
+      color_detail::mul3(color_detail::matRec709ToAp1(), 0.7f, 0.3f, 0.2f, ar, ag, ab);
+      color_detail::mul3(color_detail::matAp1ToRec709(), ar, ag, ab, rr, rg, rb);
+      CHECK(std::abs(rr - 0.7f) < 1e-5f && std::abs(rg - 0.3f) < 1e-5f && std::abs(rb - 0.2f) < 1e-5f);
+      color_detail::mul3(color_detail::matRec709ToDwg(), 0.7f, 0.3f, 0.2f, ar, ag, ab);
+      color_detail::mul3(color_detail::matDwgToRec709(), ar, ag, ab, rr, rg, rb);
+      CHECK(std::abs(rr - 0.7f) < 1e-5f && std::abs(rg - 0.3f) < 1e-5f && std::abs(rb - 0.2f) < 1e-5f);
+    }
+
+    // Auto-detect: Fusion Linear vs dark sRGB night vs Color super-white (1.08) vs +Inf!
+    CHECK(autoDetectInputColorSpace(true, 1.0f, 0.15f, 0.55f) == kCsRec709Linear);
+    CHECK(autoDetectInputColorSpace(true, 3.2f, 0.20f, 0.90f) == kCsRec709Linear);
+    CHECK(autoDetectInputColorSpace(false, 1.08f, 0.45f, 0.85f) == kCsSrgbDisplay);  // Rec.709 super-white!
+    CHECK(autoDetectInputColorSpace(true, 0.85f, 0.12f, 0.26f) == kCsSrgbDisplay);   // Dark night sRGB!
+    CHECK(autoDetectInputColorSpace(true, inf, 0.45f, 0.82f) == kCsSrgbDisplay);     // Corrupt +Inf pixel!
+    CHECK(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f) == kCsSrgbDisplay);
   }
 
   std::cout << "fx_test_cache_composite: ALL PASS\n";

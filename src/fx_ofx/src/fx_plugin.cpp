@@ -17,9 +17,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,9 +33,11 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "fx_cache.h"
+#include "fx_color.h"
 #include "fx_compositor.h"
 #include "fx_transport.h"
 #include "fx_user_config.h"
@@ -44,11 +48,11 @@
 #include "process.h"
 
 #ifndef LTXFX_VERSION
-#define LTXFX_VERSION "1.0.0"
+#define LTXFX_VERSION "1.1.0"
 #endif
 #ifndef LTXFX_VERSION_MAJOR
 #define LTXFX_VERSION_MAJOR 1
-#define LTXFX_VERSION_MINOR 0
+#define LTXFX_VERSION_MINOR 1
 #endif
 #ifndef LTXAG_DEV_BUILD
 #define LTXAG_DEV_BUILD 1
@@ -66,7 +70,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.fx";
 constexpr const char* kPluginLabel = "LTX-FX";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v2";
+constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v3";
 constexpr const char* kDummyVersion = "ltx-fx-dummy-1.0";
 
 // Clip names (AlphaMask avoids Fusion Studio's built-in reserved "EffectMask" pin!)
@@ -166,6 +170,8 @@ constexpr const char* kPMaskGenMode = "maskGenMode";
 constexpr const char* kPAiStrength = "aiDenoiseStrength";
 constexpr const char* kPQuality = "qualityMode";
 constexpr const char* kPWorkScale = "workingScale";
+constexpr const char* kPInputCs = "inputColorSpace";
+constexpr const char* kPOutputCs = "outputColorSpace";
 constexpr const char* kPProcess = "processFx";
 constexpr const char* kPCancel = "cancelFx";
 constexpr const char* kPRefresh = "refreshViewer";
@@ -212,6 +218,7 @@ constexpr const char* kPNodeId = "nodeId";
 constexpr const char* kPActiveJobId = "activeJobId";
 constexpr const char* kPRefreshTick = "refreshTick";
 constexpr const char* kPEnhancedSource = "enhancedSourcePrompt";
+constexpr const char* kPDetectedInCs = "detectedInputCs";
 
 inline bool isTruthyEnvFlag(const char* name) {
   const char* v = std::getenv(name);
@@ -644,6 +651,8 @@ class FxRenderProcessor : public OFX::MultiThread::Processor {
   OklabDelta edge_delta{};
   int view_mode = 0;  // 0=Final, 1=SplitWipe, 2=GuideOverlay, 3=AlphaMatte, 4=Diff5x
   float wipe_pos = 0.5f;
+  int resolved_in_cs = kCsSrgbDisplay;
+  int resolved_out_cs = kCsSrgbDisplay;
 
   // Optional status badge (only when uncached / input changed)
   const std::vector<float>* badge_matte = nullptr;
@@ -703,7 +712,15 @@ class FxRenderProcessor : public OFX::MultiThread::Processor {
         }
 
         // Pixel-center renderScale mapping into full-res cached FX frame (top-down in cache, bottom-up in OFX!)
-        float fr = sr, fg = sg, fb = sb;
+        // Convert source to target output color space only when out_cs != in_cs (preserves bit-exact HDR/wide-gamut
+        // untouched source pixels when Output Color Space == Same as Input!).
+        float sr_out = sr, sg_out = sg, sb_out = sb;
+        if (resolved_out_cs != resolved_in_cs) {
+          float sd_r, sd_g, sd_b;
+          colorSpaceToDisplaySrgb(sr, sg, sb, resolved_in_cs, sd_r, sd_g, sd_b);
+          displaySrgbToColorSpace(sd_r, sd_g, sd_b, resolved_out_cs, sr_out, sg_out, sb_out);
+        }
+        float fr = sr_out, fg = sg_out, fb = sb_out;
         if (have_fx) {
           const double full_x = (static_cast<double>(x) + 0.5) / rsx - static_cast<double>(src_rod.x1);
           const double full_y = (static_cast<double>(y) + 0.5) / rsy - static_cast<double>(src_rod.y1);
@@ -713,21 +730,22 @@ class FxRenderProcessor : public OFX::MultiThread::Processor {
                                                    static_cast<int>(std::floor(full_y * fx_frame->height / rod_h))));
           const int fx_y_td = fx_frame->height - 1 - fx_y_bu;
           const size_t off = (static_cast<size_t>(fx_y_td) * fx_frame->width + fx_x) * 3ULL;
-          fr = fx_frame->rgb[off + 0];
-          fg = fx_frame->rgb[off + 1];
-          fb = fx_frame->rgb[off + 2];
+          float fr_disp = fx_frame->rgb[off + 0];
+          float fg_disp = fx_frame->rgb[off + 1];
+          float fb_disp = fx_frame->rgb[off + 2];
           if (edge_delta.valid) {
-            applyEdgeColorMatch(fr, fg, fb, edge_delta);
+            applyEdgeColorMatch(fr_disp, fg_disp, fb_disp, edge_delta);
           }
+          displaySrgbToColorSpace(fr_disp, fg_disp, fb_disp, resolved_out_cs, fr, fg, fb);
         }
 
-        float or_v = sr, og_v = sg, ob_v = sb, oa_v = sa;
+        float or_v = sr_out, og_v = sg_out, ob_v = sb_out, oa_v = sa;
         if (view_mode == 2) {
           // Live Guide Mask Overlay (cyan/magenta tint showing active generation region before/after processing!)
           const float o = 0.45f * clamp01Fx(m);
-          or_v = sr * (1.0f - o) + 0.15f * o;
-          og_v = sg * (1.0f - o) + 0.85f * o;
-          ob_v = sb * (1.0f - o) + 1.00f * o;
+          or_v = sr_out * (1.0f - o) + 0.15f * o;
+          og_v = sg_out * (1.0f - o) + 0.85f * o;
+          ob_v = sb_out * (1.0f - o) + 1.00f * o;
           oa_v = 1.0f;
         } else if (view_mode == 3) {
           // Live Effect Alpha Matte preview
@@ -735,18 +753,18 @@ class FxRenderProcessor : public OFX::MultiThread::Processor {
           or_v = og_v = ob_v = mv;
           oa_v = 1.0f;
         } else if (have_fx) {
-          combineFxPixel(output_mode, is_t2v, sr, sg, sb, sa, fr, fg, fb, m, composite_mix, or_v, og_v, ob_v, oa_v);
+          combineFxPixel(output_mode, is_t2v, sr_out, sg_out, sb_out, sa, fr, fg, fb, m, composite_mix, or_v, og_v, ob_v, oa_v);
           if (view_mode == 1) {
             // Split Wipe (Source | Output)
             const double norm_x = ((static_cast<double>(x) + 0.5) / rsx - static_cast<double>(src_rod.x1)) / rod_w;
             if (norm_x < static_cast<double>(wipe_pos)) {
-              or_v = sr; og_v = sg; ob_v = sb; oa_v = sa;
+              or_v = sr_out; og_v = sg_out; ob_v = sb_out; oa_v = sa;
             }
           } else if (view_mode == 4) {
             // Difference Heatmap (5x)
-            or_v = clamp01Fx(std::abs(or_v - sr) * 5.0f);
-            og_v = clamp01Fx(std::abs(og_v - sg) * 5.0f);
-            ob_v = clamp01Fx(std::abs(ob_v - sb) * 5.0f);
+            or_v = clamp01Fx(std::abs(or_v - sr_out) * 5.0f);
+            og_v = clamp01Fx(std::abs(og_v - sg_out) * 5.0f);
+            ob_v = clamp01Fx(std::abs(ob_v - sb_out) * 5.0f);
             oa_v = 1.0f;
           }
         } else if (badge_matte && badge_w > 0 && badge_h > 0) {
@@ -811,6 +829,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pAiStrength_ = fetchDoubleParam(kPAiStrength);
     pQuality_ = fetchChoiceParam(kPQuality);
     pWorkScale_ = fetchChoiceParam(kPWorkScale);
+    pInputCs_ = fetchChoiceParam(kPInputCs);
+    pOutputCs_ = fetchChoiceParam(kPOutputCs);
     pStatus_ = fetchStringParam(kPStatus);
     pShowBadge_ = fetchBooleanParam(kPShowBadge);
 
@@ -849,6 +869,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pActiveJobId_ = fetchStringParam(kPActiveJobId);
     pRefreshTick_ = fetchIntParam(kPRefreshTick);
     pEnhancedSource_ = fetchStringParam(kPEnhancedSource);
+    pDetectedInCs_ = fetchIntParam(kPDetectedInCs);
 
     // Initialize empty nodeId / modelDir / cacheDir ONCE without ever clobbering saved project values!
     std::string nid;
@@ -862,6 +883,168 @@ class LtxFxPlugin : public OFX::ImageEffect {
     if (cdir.empty()) pCacheDir_->setValue(defaultFxCacheDir());
 
     updateDynamicUiState();
+  }
+
+  ~LtxFxPlugin() override {
+    stopWatcher();
+  }
+
+  bool isFusionPage() const {
+    // Match proven LTXAlphaGen detection: standalone Fusion Studio OR Resolve Fusion page (empty/throwing dst range).
+    const OFX::ImageEffectHostDescription* hd = OFX::getImageEffectHostDescription();
+    if (hd) {
+      std::string hn = hd->hostName + " " + hd->hostLabel;
+      for (char& c : hn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      const bool is_resolve = (hn.find("resolve") != std::string::npos);
+      if (!is_resolve && hn.find("fusion") != std::string::npos) return true;
+    }
+    if (!dstClip_) return false;
+    try {
+      OfxRangeD dr = dstClip_->getFrameRange();
+      return dr.max < dr.min;  // Resolve Fusion page reports empty dst range [0, -1]; Edit/Color report [0, N-1]
+    } catch (...) {
+      return true;  // Resolve Fusion page can throw kOfxStatFailed on dst_->getFrameRange()
+    }
+  }
+
+  int detectInputCsFromImage(const OFX::Image* img) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    if (!img) return kCsSrgbDisplay;
+    const OfxRectI b = img->getBounds();
+    const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+    if (w <= 0 || h <= 0) return kCsSrgbDisplay;
+    const int sx = std::max(1, w / 32), sy = std::max(1, h / 32);
+    std::vector<float> lumas;
+    lumas.reserve(1200);
+    float max_v = 0.0f;
+    for (int y = b.y1; y < b.y2; y += sy) {
+      for (int x = b.x1; x < b.x2; x += sx) {
+        float r, g, bl, a;
+        readSrcRgbaPixel(img, x, y, r, g, bl, a);
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) continue;
+        max_v = std::max(max_v, std::max(r, std::max(g, bl)));
+        const float l = std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * bl);
+        lumas.push_back(l);
+      }
+    }
+    if (lumas.empty()) return kCsSrgbDisplay;
+    std::sort(lumas.begin(), lumas.end());
+    const float p50 = lumas[lumas.size() / 2];
+    const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+  }
+
+  // Multi-frame Auto CS probe (first, mid, last) so a black fade-in at frame 0 never mis-locks an entire clip!
+  int detectInputCsFromClip(int first_f, int last_f) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    if (!srcClip_ || !srcClip_->isConnected()) return kCsSrgbDisplay;
+    const int probes[3] = {first_f, (first_f + last_f) / 2, last_f};
+    std::vector<float> lumas;
+    lumas.reserve(3600);
+    float max_v = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0 && probes[i] == probes[i - 1]) continue;
+      try {
+        std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(static_cast<double>(probes[i])));
+        if (!img) continue;
+        const OfxRectI b = img->getBounds();
+        const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+        if (w <= 0 || h <= 0) continue;
+        const int sx = std::max(1, w / 32), sy = std::max(1, h / 32);
+        for (int y = b.y1; y < b.y2; y += sy) {
+          for (int x = b.x1; x < b.x2; x += sx) {
+            float r, g, bl, a;
+            readSrcRgbaPixel(img.get(), x, y, r, g, bl, a);
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) continue;
+            max_v = std::max(max_v, std::max(r, std::max(g, bl)));
+            lumas.push_back(std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * bl));
+          }
+        }
+      } catch (...) {}
+    }
+    if (lumas.empty()) return kCsSrgbDisplay;
+    std::sort(lumas.begin(), lumas.end());
+    const float p50 = lumas[lumas.size() / 2];
+    const float p95 = lumas[std::min(lumas.size() - 1, (lumas.size() * 95) / 100)];
+    return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
+  }
+
+  int resolveConcreteInputCs(const OFX::Image* img_opt = nullptr, bool img_covers_full_rod = true) const {
+    const int sel = getChoice(pInputCs_);
+    if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
+    const int saved = getInt(pDetectedInCs_);
+    if (saved >= kCsSrgbDisplay && saved < kNumColorSpaces) return saved;
+    if (img_opt && img_covers_full_rod) return detectInputCsFromImage(img_opt);
+    return kCsSrgbDisplay;
+  }
+
+  void bumpRefreshTick() {
+    std::lock_guard<std::mutex> lk(tickMu_);
+    pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+  }
+
+  void stopWatcher() {
+    {
+      std::lock_guard<std::mutex> lk(watchMu_);
+      watchStop_ = true;
+    }
+    watchCv_.notify_all();
+    if (watcher_.joinable()) watcher_.join();
+  }
+
+  void startWatcher(const std::string& job_id, const std::string& cache_dir) {
+    stopWatcher();
+    {
+      std::lock_guard<std::mutex> lk(watchMu_);
+      watchStop_ = false;
+    }
+    watcher_ = std::thread([this, job_id, cache_dir]() {
+      const std::string jpath = cache_dir + "/jobs/" + job_id + ".json";
+      std::string last_status;
+      int last_done = -1;
+      bool populated_enh = false;
+      const auto t0 = std::chrono::steady_clock::now();
+      while (true) {
+        {
+          std::unique_lock<std::mutex> lk(watchMu_);
+          if (watchCv_.wait_for(lk, std::chrono::milliseconds(400), [this]() { return watchStop_; })) {
+            break;
+          }
+        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::hours(6)) break;
+        FxJobStatus js = readFxJobStatusJson(jpath);
+        if (!js.valid) continue;
+        try {
+          if (!js.status.empty() && js.status != last_status) {
+            last_status = js.status;
+            pStatus_->setValue(js.status);
+          }
+          if (!populated_enh && !js.enhanced_prompt.empty()) {
+            std::string existing_manual;
+            if (!hasEffectiveManualEnhancedPrompt(existing_manual)) {
+              // Clear pEnhancedSource_ BEFORE writing pEnhancedPrompt_ so buildParamSignature() stays 100% invariant!
+              pEnhancedSource_->setValue("");
+              pEnhancedPrompt_->setValue(js.enhanced_prompt);
+            }
+            populated_enh = true;
+          }
+          const bool terminal = (js.state == "done" || js.state == "error" || js.state == "cancelled");
+          if (terminal) {
+            pActiveJobId_->setValue("");
+            bumpRefreshTick();
+            break;
+          }
+          if (js.done_frames > last_done && js.done_frames > 0) {
+            last_done = js.done_frames;
+            bumpRefreshTick();
+          }
+        } catch (...) {
+          break;
+        }
+      }
+    });
   }
 
   bool safeGetSourceRod(double time, OfxRectD& rod, double fallback_time = -1e30) const {
@@ -895,14 +1078,21 @@ class LtxFxPlugin : public OFX::ImageEffect {
     try { sr = srcClip_->getFrameRange(); } catch (...) {}
     double lo = sr.min;
     double hi = sr.max;
-    if (hi < lo) hi = lo;
+    const bool infinite_src = (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo || (hi - lo) >= 1000000.0);
+    if (infinite_src) {
+      lo = hi = cur_time;
+    }
 
     // Intersect with timeline bounds and dstClip range if available (prevents source-handle overshoot in Resolve!)
     double tl_lo = 0.0, tl_hi = -1.0;
     try { timeLineGetBounds(tl_lo, tl_hi); } catch (...) {}
-    if (tl_hi >= tl_lo && (tl_hi - tl_lo) < (hi - lo) + 0.5) {
-      if (tl_lo > lo) lo = tl_lo;
-      if (tl_hi < hi) hi = tl_hi;
+    if (tl_hi >= tl_lo && (infinite_src || (tl_hi - tl_lo) < (hi - lo) + 0.5)) {
+      if (infinite_src) {
+        lo = tl_lo; hi = tl_hi;
+      } else {
+        if (tl_lo > lo) lo = tl_lo;
+        if (tl_hi < hi) hi = tl_hi;
+      }
     }
     if (dstClip_) {
       try {
@@ -949,6 +1139,14 @@ class LtxFxPlugin : public OFX::ImageEffect {
     }
     if (srcClip_ && OFX::getImageEffectHostDescription()->supportsMultipleClipDepths) {
       prefs.setClipBitDepth(*srcClip_, OFX::eBitDepthFloat);
+    }
+    const int om = getChoice(pOutputMode_);
+    if (om == static_cast<int>(OutputMode::StraightRgba)) {
+      prefs.setOutputPremultiplication(OFX::eImageUnPreMultiplied);
+    } else if (om == static_cast<int>(OutputMode::PremultipliedRgba)) {
+      prefs.setOutputPremultiplication(OFX::eImagePreMultiplied);
+    } else {
+      prefs.setOutputPremultiplication(OFX::eImageOpaque);
     }
     prefs.setOutputFrameVarying(true);
   }
@@ -1034,52 +1232,59 @@ class LtxFxPlugin : public OFX::ImageEffect {
     setMaskClipRoi(guide2Clip_, pad_gx, pad_gy);
   }
 
-  void changedClip(const OFX::InstanceChangedArgs&, const std::string&) override {
+  void changedClip(const OFX::InstanceChangedArgs&, const std::string& clipName) override {
+    if (clipName == kOfxImageEffectSimpleSourceClipName && getChoice(pInputCs_) == kCsAuto) {
+      pDetectedInCs_->setValue(0);
+    }
     updateDynamicUiState();
   }
 
   void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName) override {
-    if (inChangedParam_) return;
+    if (args.reason != OFX::eChangeUserEdit) return;
+    if (inChangedParam_.exchange(true)) return;
     struct Guard {
-      bool& f;
-      explicit Guard(bool& b) : f(b) { f = true; }
-      ~Guard() { f = false; }
+      std::atomic<bool>& f;
+      explicit Guard(std::atomic<bool>& b) : f(b) {}
+      ~Guard() { f.store(false); }
     } guard(inChangedParam_);
 
     try {
       if (paramName == kPFxMode || paramName == kPMaskGenMode || paramName == kPGuideSource || paramName == kPCustomRange) {
         updateDynamicUiState();
+      } else if (paramName == kPInputCs) {
+        if (getChoice(pInputCs_) == kCsAuto) pDetectedInCs_->setValue(0);
       } else if (paramName == kPModelDir || paramName == kPCacheDir) {
         std::string md, cd;
         pModelDir_->getValue(md);
         pCacheDir_->getValue(cd);
         saveFxUserConfig(md, cd);
-      } else if (paramName == kPEnhancedPrompt && args.reason == OFX::eChangeUserEdit) {
-        // Explicit user edit of Enhanced Prompt pins it to the current raw Prompt so edits are respected!
-        std::string raw_p;
+      } else if (paramName == kPEnhancedPrompt) {
+        // Explicit user edit of Enhanced Prompt pins it to current raw Prompt; clearing it unpins cleanly!
+        std::string enh_p, raw_p;
+        pEnhancedPrompt_->getValue(enh_p);
         pPrompt_->getValue(raw_p);
-        pEnhancedSource_->setValue(raw_p);
-      } else if (paramName == kPEnhancePrompt && args.reason == OFX::eChangeUserEdit) {
+        pEnhancedSource_->setValue(normalizePromptWs(enh_p).empty() ? "" : raw_p);
+      } else if (paramName == kPEnhancePrompt) {
         onEnhancePromptClicked(args.time);
-      } else if (paramName == kPProcess && args.reason == OFX::eChangeUserEdit) {
+      } else if (paramName == kPProcess) {
         onProcessClicked(args.time);
-      } else if (paramName == kPCancel && args.reason == OFX::eChangeUserEdit) {
+      } else if (paramName == kPCancel) {
         onCancelClicked();
-      } else if (paramName == kPRefresh && args.reason == OFX::eChangeUserEdit) {
+      } else if (paramName == kPRefresh) {
         pollJobStatusOnUiThread();
-        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
-      } else if (paramName == kPPurgeNode && args.reason == OFX::eChangeUserEdit) {
+        bumpRefreshTick();
+      } else if (paramName == kPPurgeNode) {
         std::string cd;
         pCacheDir_->getValue(cd);
         purgeFxFrameCache(cd, /*include_prompt_cache=*/false);
         pStatus_->setValue("Purged LTX-FX frame cache (prompt cache preserved).");
-        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
-      } else if (paramName == kPPurgeAll && args.reason == OFX::eChangeUserEdit) {
+        bumpRefreshTick();
+      } else if (paramName == kPPurgeAll) {
         std::string cd;
         pCacheDir_->getValue(cd);
         purgeFxFrameCache(cd, /*include_prompt_cache=*/true);
         pStatus_->setValue("Purged all LTX-FX frame & prompt caches.");
-        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+        bumpRefreshTick();
       }
     } catch (const std::exception& e) {
       try { pStatus_->setValue(std::string("Plugin error: ") + e.what()); } catch (...) {}
@@ -1152,15 +1357,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pNodeId_->getValue(node_id);
     pCacheDir_->getValue(cache_dir);
 
-    const std::string resolved_mode = resolveEffectiveFxMode();
-    const std::string sig = buildParamSignature(resolved_mode);
-    const std::string key = fxFrameCacheKey(node_id, frame, sig, 0);
-
-    CachedFxFrame cached_fx;
-    bool have_valid_fx = false;
-    std::string badge_caption = "NOT PROCESSED";
-
-    // Only run full-frame thumb validation when src bounds cover full scaled src_rod (never falsely reject tiles!)
+    // Only run full-frame thumb validation & Auto CS stats when src bounds cover full scaled src_rod (never falsely reject tiles!)
     const OfxRectI sb_live = src->getBounds();
     const int exp_x1 = static_cast<int>(std::floor(src_rod.x1 * rsx_safe));
     const int exp_y1 = static_cast<int>(std::floor(src_rod.y1 * rsy_safe));
@@ -1170,13 +1367,24 @@ class LtxFxPlugin : public OFX::ImageEffect {
         (sb_live.x1 <= exp_x1 + 1 && sb_live.y1 <= exp_y1 + 1 &&
          sb_live.x2 >= exp_x2 - 1 && sb_live.y2 >= exp_y2 - 1);
 
+    const std::string resolved_mode = resolveEffectiveFxMode();
+    const int resolved_in_cs = resolveConcreteInputCs(src.get(), src_covers_full_rod);
+    const int out_cs_sel = getChoice(pOutputCs_);
+    const int resolved_out_cs = (out_cs_sel >= kCsSrgbDisplay && out_cs_sel < kNumColorSpaces) ? out_cs_sel : resolved_in_cs;
+    const std::string sig = buildParamSignature(resolved_mode, resolved_in_cs);
+    const std::string key = fxFrameCacheKey(node_id, frame, sig, 0);
+
+    CachedFxFrame cached_fx;
+    bool have_valid_fx = false;
+    std::string badge_caption = "NOT PROCESSED";
+
     if (readCachedFxFrame(cache_dir, key, cached_fx)) {
       FxThumb4Ch disk_th;
       if (src_covers_full_rod && readCachedFxThumb(cache_dir, key, disk_th)) {
         const bool check_mask = (resolved_mode == "masked_region" || resolved_mode == "background_replace");
         FxThumb4Ch live_th = buildLiveThumb(
             src.get(), g1.get(), g2.get(), src_rod, g1_rod, g2_rod, uv_g1, uv_g2,
-            g_ch_mode, av_g1, av_g2, av_src, check_mask, rsx_safe, rsy_safe);
+            g_ch_mode, av_g1, av_g2, av_src, check_mask, rsx_safe, rsy_safe, resolved_in_cs);
         if (fxThumbsMatch(disk_th, live_th, check_mask)) {
           have_valid_fx = true;
         } else {
@@ -1351,8 +1559,10 @@ class LtxFxPlugin : public OFX::ImageEffect {
             int sx = sb.x1 + std::min(sb_w - 1, ix * stp);
             float sr, sg, sb2, sa;
             readSrcRgbaPixel(src.get(), sx, sy, sr, sg, sb2, sa);
+            float sdr, sdg, sdb;
+            colorSpaceToDisplaySrgb(sr, sg, sb2, resolved_in_cs, sdr, sdg, sdb);
             size_t o = (static_cast<size_t>(iy) * sw + ix) * 3ULL;
-            s_sub[o + 0] = sr; s_sub[o + 1] = sg; s_sub[o + 2] = sb2;
+            s_sub[o + 0] = sdr; s_sub[o + 1] = sdg; s_sub[o + 2] = sdb;
             const double full_x = (static_cast<double>(sx) + 0.5) / rsx_safe - static_cast<double>(src_rod.x1);
             const double full_y = (static_cast<double>(sy) + 0.5) / rsy_safe - static_cast<double>(src_rod.y1);
             const int fx_x = std::max(0, std::min(cached_fx.width - 1, static_cast<int>(std::floor(full_x * cached_fx.width / rod_w))));
@@ -1418,6 +1628,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
     proc.edge_delta = edge_delta;
     proc.view_mode = view_mode;
     proc.wipe_pos = static_cast<float>(getDbl(pWipePos_));
+    proc.resolved_in_cs = resolved_in_cs;
+    proc.resolved_out_cs = resolved_out_cs;
     proc.badge_matte = badge.empty() ? nullptr : &badge;
     proc.badge_w = bw;
     proc.badge_h = bh;
@@ -1471,7 +1683,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     return false;
   }
 
-  std::string buildParamSignature(const std::string& resolved_mode) const {
+  std::string buildParamSignature(const std::string& resolved_mode, int resolved_in_cs) const {
     std::string prompt;
     bool use_previewed = hasEffectiveManualEnhancedPrompt(prompt);
     if (!use_previewed) pPrompt_->getValue(prompt);
@@ -1482,6 +1694,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     std::ostringstream os;
     os << (dummy ? kDummyVersion : kModelVersion)
        << "|m=" << resolved_mode
+       << "|cs=" << resolved_in_cs
        << "|p=" << sha256HexStr(prompt).substr(0, 24)
        << "|ae=" << ((!use_previewed && getBool(pAutoEnhance_)) ? 1 : 0)
        << "|mg=" << getChoice(pMaskGenMode_)
@@ -1514,7 +1727,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
       bool av_src,
       bool include_mask,
       double rsx,
-      double rsy) const {
+      double rsy,
+      int resolved_in_cs) const {
     FxThumb4Ch th;
     th.data.assign(static_cast<size_t>(kThumbW) * kThumbH * 4ULL, 0.0f);
     const int rod_w = std::max(1, src_rod.x2 - src_rod.x1);
@@ -1532,10 +1746,12 @@ class LtxFxPlugin : public OFX::ImageEffect {
         const int sx = static_cast<int>(std::floor((src_rod.x1 + tx_px) * rsx));
         float r, g, b, a;
         readSrcRgbaPixel(src, sx, sy, r, g, b, a);
+        float dr, dg, db;
+        colorSpaceToDisplaySrgb(r, g, b, resolved_in_cs, dr, dg, db);
         const size_t o = (static_cast<size_t>(ty) * kThumbW + tx) * 4ULL;
-        th.data[o + 0] = std::log2(1.0f + clamp01Fx(r) * 63.0f) / 6.0f;
-        th.data[o + 1] = std::log2(1.0f + clamp01Fx(g) * 63.0f) / 6.0f;
-        th.data[o + 2] = std::log2(1.0f + clamp01Fx(b) * 63.0f) / 6.0f;
+        th.data[o + 0] = std::log2(1.0f + clamp01Fx(dr) * 63.0f) / 6.0f;
+        th.data[o + 1] = std::log2(1.0f + clamp01Fx(dg) * 63.0f) / 6.0f;
+        th.data[o + 2] = std::log2(1.0f + clamp01Fx(db) * 63.0f) / 6.0f;
         if (include_mask) {
           float mv = 0.0f;
           if (gsrc == 3) {
@@ -1568,7 +1784,11 @@ class LtxFxPlugin : public OFX::ImageEffect {
     // (prevents Refresh Viewer from mutating pEnhancedPrompt_ and invalidating buildParamSignature!)
     std::string existing_manual;
     if (!js.enhanced_prompt.empty() && !hasEffectiveManualEnhancedPrompt(existing_manual)) {
+      pEnhancedSource_->setValue("");
       pEnhancedPrompt_->setValue(js.enhanced_prompt);
+    }
+    if (js.state == "done" || js.state == "error" || js.state == "cancelled") {
+      pActiveJobId_->setValue("");
     }
   }
 
@@ -1601,6 +1821,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
       try {
         std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(cur_time));
         if (img) {
+          const int tel_cs = resolveConcreteInputCs(img.get(), true);
           const OfxRectI b = img->getBounds();
           const int w = b.x2 - b.x1, h = b.y2 - b.y1;
           if (w > 0 && h > 0) {
@@ -1611,9 +1832,11 @@ class LtxFxPlugin : public OFX::ImageEffect {
               for (int x = b.x1; x < b.x2; x += sx) {
                 float r, g, bl, a;
                 readSrcRgbaPixel(img.get(), x, y, r, g, bl, a);
-                sum_l += 0.2126 * clamp01Fx(r) + 0.7152 * clamp01Fx(g) + 0.0722 * clamp01Fx(bl);
-                sum_r += clamp01Fx(r);
-                sum_b += clamp01Fx(bl);
+                float dr, dg, db;
+                colorSpaceToDisplaySrgb(r, g, bl, tel_cs, dr, dg, db);
+                sum_l += 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+                sum_r += dr;
+                sum_b += db;
                 ++cnt;
               }
             }
@@ -1675,6 +1898,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
   }
 
   void onCancelClicked() {
+    stopWatcher();
     std::string active_job, cache_dir;
     pActiveJobId_->getValue(active_job);
     pCacheDir_->getValue(cache_dir);
@@ -1684,9 +1908,11 @@ class LtxFxPlugin : public OFX::ImageEffect {
     }
     writeCancelMarker(cache_dir + "/jobs/" + active_job + ".cancel");
     pStatus_->setValue("Cancellation requested; stopping LTX-FX...");
+    startWatcher(active_job, cache_dir);
   }
 
   void onProcessClicked(double cur_time) {
+    stopWatcher();  // Stop any prior watcher BEFORE staging or touching pActiveJobId_!
     if (!srcClip_ || !srcClip_->isConnected()) {
       pStatus_->setValue("Connect a Source video clip first.");
       return;
@@ -1751,6 +1977,13 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const bool need_mask_ch = (resolved_mode == "masked_region" || resolved_mode == "background_replace");
     const int channels = need_mask_ch ? 4 : 3;
 
+    // Resolve concrete Input Color Space (Auto probes first/mid/last frames so black fade-ins never mis-lock!)
+    int resolved_in_cs = detectInputCsFromClip(first_f, last_f);
+    if (resolved_in_cs < kCsSrgbDisplay || resolved_in_cs >= kNumColorSpaces) {
+      resolved_in_cs = kCsSrgbDisplay;
+    }
+    pDetectedInCs_->setValue(resolved_in_cs);
+
     const std::string node_id = [&]() {
       std::string s;
       pNodeId_->getValue(s);
@@ -1758,7 +1991,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
       return s;
     }();
     const std::string job_id = randomHexId24();
-    const std::string param_sig = buildParamSignature(resolved_mode);
+    const std::string param_sig = buildParamSignature(resolved_mode, resolved_in_cs);
 
     const uint64_t staged_bytes = static_cast<uint64_t>(n_frames) * W * H * channels * 2ULL;
     const std::string staging_dir = chooseFxStagingDir(cache_dir, staged_bytes);
@@ -1868,10 +2101,12 @@ class LtxFxPlugin : public OFX::ImageEffect {
           const int sx = src_rod.x1 + x;
           float r, g, b, a;
           readSrcRgbaPixel(s_img.get(), sx, sy, r, g, b, a);
+          float dr, dg, db;
+          colorSpaceToDisplaySrgb(r, g, b, resolved_in_cs, dr, dg, db);
           const size_t o = (static_cast<size_t>(y_td) * W + x) * channels;
-          frame_buf[o + 0] = clamp01Fx(r);
-          frame_buf[o + 1] = clamp01Fx(g);
-          frame_buf[o + 2] = clamp01Fx(b);
+          frame_buf[o + 0] = dr;
+          frame_buf[o + 1] = dg;
+          frame_buf[o + 2] = db;
           if (channels == 4) {
             float mv = 0.0f;
             if (gsrc == 3) {
@@ -1983,12 +2218,18 @@ class LtxFxPlugin : public OFX::ImageEffect {
     }
 
     pActiveJobId_->setValue(job_id);
-    pStatus_->setValue("Started LTX-FX (" + std::to_string(n_frames) + "f, " + resolved_mode +
-                       "). Click Refresh Viewer to check progress.");
-    pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+    pStatus_->setValue("Processing LTX-FX (" + std::to_string(n_frames) + "f, " + resolved_mode +
+                       ", " + inputColorSpaceNames()[resolved_in_cs] + ")...");
+    bumpRefreshTick();
+    startWatcher(job_id, cache_dir);
   }
 
-  bool inChangedParam_ = false;
+  std::atomic<bool> inChangedParam_{false};
+  std::mutex tickMu_;
+  std::mutex watchMu_;
+  std::condition_variable watchCv_;
+  bool watchStop_ = false;
+  std::thread watcher_;
 
   OFX::Clip* dstClip_ = nullptr;
   OFX::Clip* srcClip_ = nullptr;
@@ -2004,6 +2245,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
   OFX::DoubleParam* pAiStrength_ = nullptr;
   OFX::ChoiceParam* pQuality_ = nullptr;
   OFX::ChoiceParam* pWorkScale_ = nullptr;
+  OFX::ChoiceParam* pInputCs_ = nullptr;
+  OFX::ChoiceParam* pOutputCs_ = nullptr;
   OFX::StringParam* pStatus_ = nullptr;
   OFX::BooleanParam* pShowBadge_ = nullptr;
 
@@ -2042,6 +2285,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
   OFX::StringParam* pActiveJobId_ = nullptr;
   OFX::IntParam* pRefreshTick_ = nullptr;
   OFX::StringParam* pEnhancedSource_ = nullptr;
+  OFX::IntParam* pDetectedInCs_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -2172,6 +2416,8 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
     }
     addChoice(kPQuality, "Speed / Quality", kQualityNames, 3, 0, g1);
     addChoice(kPWorkScale, "Working Scale", kScaleNames, 3, 0, g1);
+    addChoice(kPInputCs, "Input Color Space", inputColorSpaceNames(), kNumColorSpaces, 0, g1);
+    addChoice(kPOutputCs, "Output Color Space", outputColorSpaceNames(), kNumColorSpaces, 0, g1);
 
     auto addBtn = [&](const char* id, const char* lbl, OFX::GroupParamDescriptor* grp) {
       OFX::PushButtonParamDescriptor* p = desc.definePushButtonParam(id);
@@ -2412,6 +2658,13 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
       p->setIsSecret(true);
       p->setDefault(0);
       p->setAnimates(false);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPDetectedInCs);
+      p->setIsSecret(true);
+      p->setDefault(0);
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
     }
   }
 
