@@ -18,7 +18,7 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BUNDLES=(LTXAlphaGen.ofx.bundle LTXSDR2HDR.ofx.bundle)
+BUNDLES=(LTXAlphaGen.ofx.bundle LTXSDR2HDR.ofx.bundle LTXVFXSuite.ofx.bundle)
 DEST=/Library/OFX/Plugins
 
 UNINSTALL=0
@@ -67,4 +67,4 @@ for NAME in "${BUNDLES[@]}"; do
   chmod -R go-w "$DEST/$NAME"
   echo "Installed $DEST/$NAME."
 done
-echo "Done. Start Resolve/Fusion: Effects > OpenFX > Creative Video Tips > LTX Alpha Gen & LTX-SDR-2-HDR."
+echo "Done. Start Resolve/Fusion: Effects > OpenFX > Creative Video Tips > LTX Alpha Gen, LTX-SDR-2-HDR, & LTX VFX Suite (6 nodes)."

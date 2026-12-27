@@ -214,3 +214,13 @@ endif()
 if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/hdr_engine/CMakeLists.txt")
   add_subdirectory(hdr_engine)
 endif()
+
+# Independent LTX-2.5 VFX Suite (6 OpenFX nodes: Restore, Decompression, Deblur, Refine-Details,
+# Colorization, Clean-Plate) + native C++20 MLX 0.33.0 VFX engine.
+set(VFX_BUNDLE_DIR ${CMAKE_BINARY_DIR}/LTXVFXSuite.ofx.bundle)
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/vfx_ofx/CMakeLists.txt")
+  add_subdirectory(vfx_ofx)
+endif()
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/vfx_engine/CMakeLists.txt")
+  add_subdirectory(vfx_engine)
+endif()

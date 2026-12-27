@@ -60,9 +60,10 @@ build() {  # build <folder> <ON|OFF>
   grep -E "warning:" "$log_file" || true
   [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/LTXAlphaGen.ofx" ] || { echo "LTXAlphaGen build FAILED" >&2; exit 1; }
   [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/LTXSDR2HDR.ofx" ] || { echo "LTXSDR2HDR build FAILED" >&2; exit 1; }
-  if [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/ltxag_engine" ] && [ ! -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/ltxhdr_engine" ]; then
-    echo "ltxhdr_engine build FAILED" >&2
-    exit 1
+  [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/MacOS/LTXVFXSuite.ofx" ] || { echo "LTXVFXSuite build FAILED" >&2; exit 1; }
+  if [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/ltxag_engine" ]; then
+    [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/ltxhdr_engine" ] || { echo "ltxhdr_engine build FAILED" >&2; exit 1; }
+    [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/MacOS/ltxvfx_engine" ] || { echo "ltxvfx_engine build FAILED" >&2; exit 1; }
   fi
 }
 
@@ -79,4 +80,4 @@ if [ $SYSTEST = 1 ]; then
     --host "$SYS/ltxag_systest" --work "$SYS/systest_work" --job-python "$TESTPY/bin/python" \
     | grep -E "PASS|FAIL|tests,"
 fi
-echo "Built $BUILD/LTXAlphaGen.ofx.bundle and $BUILD/LTXSDR2HDR.ofx.bundle ($PORT_VERSION). Next: ./install.sh"
+echo "Built LTXAlphaGen.ofx.bundle, LTXSDR2HDR.ofx.bundle, and LTXVFXSuite.ofx.bundle in $BUILD ($PORT_VERSION). Next: ./install.sh"

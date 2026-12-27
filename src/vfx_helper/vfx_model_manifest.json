@@ -1,0 +1,123 @@
+{
+  "manifest_version": 1,
+  "backend": "mlx-vfx-cpp",
+  "note": "LTX-2.5 VFX Suite (6 IC-LoRA tasks). Shares base transformer + VAE weights with LTX Alpha Gen and LTX-SDR-2-HDR when installed in the same model directory.",
+  "uv": {
+    "version": "0.12.18",
+    "darwin": {
+      "url": "https://github.com/astral-sh/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz",
+      "size": 16963768,
+      "sha256": "cf40e0c6a202190ccd9e0406dcfdd5b2d6668a9a5c779b17948963df32aafe5b"
+    }
+  },
+  "runtime": {
+    "python": "3.12.13",
+    "packages": ["numpy>=1.26,<3.0"]
+  },
+  "base_files": [
+    {
+      "key": "vae_encoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_encoder.safetensors",
+      "hf_path": "vae_encoder.safetensors",
+      "size": 637885335,
+      "sha256": "101970a6cdc83345fa591027d0e5106ae53a1b291220f76640b58c2177e407a5",
+      "gated": false
+    },
+    {
+      "key": "vae_diffusion_decoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_diffusion_decoder.safetensors",
+      "hf_path": "vae_diffusion_decoder.safetensors",
+      "size": 834318910,
+      "sha256": "fd375f506e806d15bfc965b604204e976a1f698effd164cf4b608e76551a5362",
+      "gated": false
+    },
+    {
+      "key": "transformer-distilled.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-ditq8",
+      "revision": "5724211c8d1600f15062c9c9667440325f252220",
+      "path": "transformer-distilled.safetensors",
+      "hf_path": "transformer-distilled.safetensors",
+      "size": 20595218444,
+      "sha256": "3ec5ee0bdf03c00bcbd28e3770994267b028054991e015d1875a8e74cc0aea80",
+      "gated": false
+    }
+  ],
+  "tasks": {
+    "restore": {
+      "label": "LTX-Restore",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Restore",
+      "revision": "edcc59233ba034620962fd0fd554a37abaf64c23",
+      "path": "loras/ltx-2.5-22b-ic-lora-restore-1.0.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-restore-1.0.safetensors",
+      "size": 1711643914,
+      "sha256": "357728bc704b3f56e59c5f09cf0540ef3b3fb88a93bbd0b050dbfacd5e05c8b0",
+      "prompt_emb": "embeddings/vfx-restore-prompt-emb.safetensors",
+      "default_prompt": "ENHANCE QUALITY. Clean, restored, sharp film footage with natural texture, balanced exposure, and zero scratches, dust, or noise.",
+      "gated": true
+    },
+    "decompression": {
+      "label": "LTX-Decompression",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Decompression",
+      "revision": "34d894589c9ae0e4e62646c8d3e24fe95862a033",
+      "path": "loras/ltx-2.5-22b-ic-lora-decompression-0.9.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-decompression-0.9.safetensors",
+      "size": 906080571,
+      "sha256": "dd42b8fb53e2fb004bc36479ce4f1ea977ec5ba2160aba51e0fbfdcce00db0b1",
+      "prompt_emb": "embeddings/vfx-decompression-prompt-emb.safetensors",
+      "default_prompt": "ENHANCE QUALITY. Clean, uncompressed, crisp video footage free of codec blocking, mosquito noise, banding, and compression artifacts.",
+      "gated": true
+    },
+    "deblur": {
+      "label": "LTX-Deblur",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Deblur",
+      "revision": "3cb83280c7559fbfd85a499a888f16728f548090",
+      "path": "loras/ltx-2.5-22b-ic-lora-deblur-0.9.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-deblur-0.9.safetensors",
+      "size": 906080571,
+      "sha256": "62dce32f671429c0ca98fdba997cabb9925fcfe79bbf788c5aa62a3a4c4a5a93",
+      "prompt_emb": "embeddings/vfx-deblur-prompt-emb.safetensors",
+      "default_prompt": "DEBLUR. Sharp, crisp, in-focus photographic video footage with clear edges and natural fine details.",
+      "gated": true
+    },
+    "refinedetails": {
+      "label": "LTX-Refine-Details",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Refine-Details",
+      "revision": "92ff73686c0d6c69a7202caad7e22d1aaa309b9d",
+      "path": "loras/ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
+      "size": 1308787534,
+      "sha256": "771a84f70e143af89867fc714ebbf7bd6edcaa4974c0360cba4a2d292a99f0e6",
+      "prompt_emb": "embeddings/vfx-refinedetails-prompt-emb.safetensors",
+      "default_prompt": "ENHANCE QUALITY. Ultra-sharp photographic detail, natural micro-textures, crisp high-frequency clarity preserving the exact scene.",
+      "gated": true
+    },
+    "colorization": {
+      "label": "LTX-Colorization",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Colorization",
+      "revision": "aaf4c3059b2845219601c269de54b9c79090dbc7",
+      "path": "loras/ltx-2.5-22b-ic-lora-colorization-0.9.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-colorization-0.9.safetensors",
+      "size": 906080571,
+      "sha256": "0fe109f249778531442ddca35251e1eed0e44c98a7d7f4344e353b878ed98b6f",
+      "prompt_emb": "embeddings/vfx-colorization-prompt-emb.safetensors",
+      "default_prompt": "COLORIZE. Natural, realistic, temporally consistent cinematic color film photography with accurate skin tones and authentic lighting.",
+      "gated": true
+    },
+    "cleanplate": {
+      "label": "LTX-Clean-Plate",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-Clean-Plate",
+      "revision": "87056fa96550168c92f69a4df911a83d8b2e003a",
+      "path": "loras/ltx-2.5-22b-ic-lora-clean-plate-1.0.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-clean-plate-1.0.safetensors",
+      "size": 327318439,
+      "sha256": "27f4f7ba552d3bf7273dd817291123a5934f17e7698ca9cd8945b079a5358393",
+      "prompt_emb": "embeddings/vfx-cleanplate-prompt-emb.safetensors",
+      "default_prompt": "An empty clean plate of the exact same location and camera movement with consistent background lighting and geometry. No people, foreground objects, or obstructions.",
+      "gated": true
+    }
+  }
+}
