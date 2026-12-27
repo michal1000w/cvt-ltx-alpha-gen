@@ -1228,7 +1228,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
     return autoDetectInputColorSpace(isFusionPage(), max_v, p50, p95);
   }
 
-  int detectInputCsFromClip(int first_f, int last_f) const {
+  int detectInputCsFromClip(int first_f, int last_f, const OFX::Image* bg0_opt = nullptr) const {
     const int sel = getChoice(pInputCs_);
     if (sel >= kCsSrgbDisplay && sel < kNumColorSpaces) return sel;
     if (!bgClip_ || !bgClip_->isConnected()) return kCsSrgbDisplay;
@@ -1239,7 +1239,12 @@ class LtxComposePlugin : public OFX::ImageEffect {
     for (int i = 0; i < 3; ++i) {
       if (i > 0 && probes[i] == probes[i - 1]) continue;
       try {
-        std::unique_ptr<OFX::Image> img(bgClip_->fetchImage(static_cast<double>(probes[i])));
+        std::unique_ptr<OFX::Image> owned_img;
+        const OFX::Image* img = (i == 0 && bg0_opt) ? bg0_opt : nullptr;
+        if (!img) {
+          owned_img.reset(bgClip_->fetchImage(static_cast<double>(probes[i])));
+          img = owned_img.get();
+        }
         if (!img) continue;
         const OfxRectI b = img->getBounds();
         const int w = b.x2 - b.x1, h = b.y2 - b.y1;
@@ -1248,7 +1253,7 @@ class LtxComposePlugin : public OFX::ImageEffect {
         for (int y = b.y1; y < b.y2; y += sy) {
           for (int x = b.x1; x < b.x2; x += sx) {
             float r, g, bl, a;
-            readImageRgba(img.get(), x, y, r, g, bl, a);
+            readImageRgba(img, x, y, r, g, bl, a);
             if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) continue;
             max_v = std::max(max_v, std::max(r, std::max(g, bl)));
             lumas.push_back(std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * bl));
@@ -1735,9 +1740,10 @@ class LtxComposePlugin : public OFX::ImageEffect {
       pStatus_->setValue("Error: Invalid Background dimensions.");
       return;
     }
+    // CRITICAL (Resolve Fusion AB-BA deadlock prevention): NEVER call param->setValue() before the last
+    // clip->fetchImage() call inside changedParam()! Persist pDetectedInCs_ and pNodeId_ AFTER staging completes.
     const std::string manual_enh = currentEffectiveManualPrompt();
-    const int resolved_in_cs = detectInputCsFromClip(first_f, last_f);
-    pDetectedInCs_->setValue(resolved_in_cs);
+    const int resolved_in_cs = detectInputCsFromClip(first_f, last_f, bg0.get());
 
     // Choose staging directory with disk space safety check
     const uint64_t staged_bytes = static_cast<uint64_t>(n_frames) * static_cast<uint64_t>(H) *
@@ -1751,9 +1757,10 @@ class LtxComposePlugin : public OFX::ImageEffect {
 
     std::string node_id;
     pNodeId_->getValue(node_id);
+    bool need_save_node_id = false;
     if (node_id.empty()) {
       node_id = randomHexId24();
-      pNodeId_->setValue(node_id);
+      need_save_node_id = true;
     }
     const std::string job_id = randomHexId24();
     const std::string input_bin = staging_dir + "/ltxc_in_" + job_id + ".bin";
@@ -1943,6 +1950,8 @@ class LtxComposePlugin : public OFX::ImageEffect {
       return;
     }
 
+    if (need_save_node_id) pNodeId_->setValue(node_id);
+    pDetectedInCs_->setValue(resolved_in_cs);
     pActiveJobId_->setValue(job_id);
     pStatus_->setValue("Processing LTX-Compose (" + std::to_string(n_frames) + "f, " +
                        std::to_string(W) + "x" + std::to_string(H) + ", " +

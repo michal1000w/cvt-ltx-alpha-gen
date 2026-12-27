@@ -1978,18 +1978,20 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const int channels = need_mask_ch ? 4 : 3;
 
     // Resolve concrete Input Color Space (Auto probes first/mid/last frames so black fade-ins never mis-lock!)
+    // CRITICAL (Resolve Fusion AB-BA deadlock prevention): NEVER call param->setValue() before the last
+    // clip->fetchImage() call inside changedParam()! Persist pDetectedInCs_ and pNodeId_ AFTER staging completes.
     int resolved_in_cs = detectInputCsFromClip(first_f, last_f);
     if (resolved_in_cs < kCsSrgbDisplay || resolved_in_cs >= kNumColorSpaces) {
       resolved_in_cs = kCsSrgbDisplay;
     }
-    pDetectedInCs_->setValue(resolved_in_cs);
 
-    const std::string node_id = [&]() {
-      std::string s;
-      pNodeId_->getValue(s);
-      if (s.empty()) { s = randomHexId24(); pNodeId_->setValue(s); }
-      return s;
-    }();
+    std::string node_id;
+    pNodeId_->getValue(node_id);
+    bool need_save_node_id = false;
+    if (node_id.empty()) {
+      node_id = randomHexId24();
+      need_save_node_id = true;
+    }
     const std::string job_id = randomHexId24();
     const std::string param_sig = buildParamSignature(resolved_mode, resolved_in_cs);
 
@@ -2217,6 +2219,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
       return;
     }
 
+    if (need_save_node_id) pNodeId_->setValue(node_id);
+    pDetectedInCs_->setValue(resolved_in_cs);
     pActiveJobId_->setValue(job_id);
     pStatus_->setValue("Processing LTX-FX (" + std::to_string(n_frames) + "f, " + resolved_mode +
                        ", " + inputColorSpaceNames()[resolved_in_cs] + ")...");
