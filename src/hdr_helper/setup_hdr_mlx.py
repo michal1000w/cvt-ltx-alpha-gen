@@ -37,9 +37,9 @@ class _KeepTokenOnHost(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         nxt = super().redirect_request(req, fp, code, msg, headers, newurl)
         if nxt is not None:
-            old_host = urllib.parse.urlparse(req.full_url).hostname
-            new_host = urllib.parse.urlparse(newurl).hostname
-            if old_host != new_host:
+            old_u = urllib.parse.urlparse(req.full_url)
+            new_u = urllib.parse.urlparse(newurl)
+            if old_u.hostname != new_u.hostname or (old_u.scheme == "https" and new_u.scheme != "https"):
                 nxt.remove_header("Authorization")
                 nxt.remove_header("authorization")
                 nxt.unredirected_hdrs.pop("Authorization", None)
@@ -270,7 +270,15 @@ def main() -> int:
     if a.skip_runtime and not (a.ltx_python and os.path.isfile(a.ltx_python)):
         ap.error("--skip-runtime requires an existing --ltx-python executable")
 
-    token = os.environ.pop("HF_TOKEN", "")
+    token = os.environ.pop("HF_TOKEN", "").strip()
+    if not token:
+        hf_tok_path = os.path.expanduser("~/.cache/huggingface/token")
+        if os.path.isfile(hf_tok_path):
+            try:
+                with open(hf_tok_path, encoding="utf-8") as tf:
+                    token = tf.read().strip()
+            except OSError:
+                token = ""
     with open(os.path.join(HERE, "hdr_model_manifest.json"), encoding="utf-8") as f:
         man = json.load(f)
 

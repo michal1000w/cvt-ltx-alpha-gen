@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
 
   std::string tmpCache = "/tmp/ltxhdr_e2e_ofx_" + std::to_string(::getpid());
   ::mkdir(tmpCache.c_str(), 0700);
+  ::setenv("HOME", tmpCache.c_str(), 1);
 
   systest::Host host(ofxPath);
   check(host.loaded(), ("dlopen LTXSDR2HDR.ofx: " + host.loadError()).c_str());

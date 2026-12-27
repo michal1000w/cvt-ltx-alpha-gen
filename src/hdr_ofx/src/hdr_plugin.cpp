@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -750,7 +751,13 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       return;
     }
     if (paramName == kPProcess) {
-      onProcessClicked(args.time);
+      try {
+        onProcessClicked(args.time);
+      } catch (const std::exception& e) {
+        pStatus_->setValue(std::string("Process error: ") + e.what());
+      } catch (...) {
+        pStatus_->setValue("Process error: unexpected host exception.");
+      }
     } else if (paramName == kPRefresh) {
       refreshJobStatus();
       int t = 0;
@@ -921,16 +928,42 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
     saveHdrUserConfig(cfg);
   }
 
+  // Resolve/Fusion comp range (matches LTXAlphaGen's proven Resolve port):
+  // srcClip_->getFrameRange() in Resolve/Fusion returns the full source media range (or exclusive
+  // end frame) which extends past the Fusion comp's deliverable range! Intersect with timeline
+  // bounds (or output clip range) so Process / Purge / Save never request undeliverable frames.
+  bool compRange(int& first, int& last) {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    const OfxRangeD r = srcClip_->getFrameRange();
+    first = static_cast<int>(std::llround(r.min));
+    last = static_cast<int>(std::llround(r.max));
+    double t1 = 0.0, t2 = 0.0;
+    try {
+      timeLineGetBounds(t1, t2);
+    } catch (const std::exception&) {}
+    OfxRangeD dr{0.0, -1.0};
+    try {
+      if (dstClip_) dr = dstClip_->getFrameRange();
+    } catch (const std::exception&) {}
+    if (!(t2 > t1) && dr.max >= dr.min) {
+      t1 = dr.min;
+      t2 = dr.max;
+    }
+    if (t2 > t1) {
+      first = std::max(first, static_cast<int>(std::llround(t1)));
+      last = std::min(last, static_cast<int>(std::llround(t2)));
+    }
+    return last >= first;
+  }
+
   void onPurgeNode() {
     std::string nodeId, cacheRoot;
     pNodeId_->getValue(nodeId);
     pCacheDir_->getValue(cacheRoot);
     if (cacheRoot.empty()) cacheRoot = hdrCacheSettings(loadHdrUserConfig()).root;
     std::string sig = buildParamSignature();
-    OfxRangeD range = srcClip_->getFrameRange();
-    int first = static_cast<int>(std::llround(range.min));
-    int last = static_cast<int>(std::llround(range.max));
-    if (last < first || (last - first) > 50000) {
+    int first = 0, last = -1;
+    if (!compRange(first, last) || (last - first) > 50000) {
       pStatus_->setValue("No valid clip range to purge.");
       return;
     }
@@ -990,9 +1023,10 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       return;
     }
 
-    OfxRangeD range = srcClip_->getFrameRange();
-    int first = static_cast<int>(std::llround(range.min));
-    int last = static_cast<int>(std::llround(range.max));
+    int first = 0, last = -1;
+    if (!compRange(first, last)) {
+      first = last = static_cast<int>(std::llround(currentTime));
+    }
     int wantFirst = 0, wantLast = 0;
     pFirstFrame_->getValue(wantFirst);
     pLastFrame_->getValue(wantLast);
@@ -1004,6 +1038,15 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
     }
     if (last < first) {
       first = last = static_cast<int>(std::llround(currentTime));
+    }
+    // Defensive Resolve/Fusion boundary probe: some clips report exclusive end frame (e.g. max=271
+    // for frames 0..270). Trim a single undeliverable boundary frame cleanly instead of failing!
+    if (last > first) {
+      std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
+      if (!probeLast) {
+        std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+        if (probePrev) --last;
+      }
     }
     const int totalFrames = last - first + 1;
 
@@ -1135,11 +1178,22 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
     const std::string engineBin = useDummy ? "" : bundledEngineBinary();
     const std::string pyExe = resolvePythonExe(cfg, modelDir, pyOverride);
     const std::string sockPath = shortPerUserSocketPath();
-    double fps = srcClip_->getFrameRate();
-    if (!(fps > 0.0) || !std::isfinite(fps)) fps = 24.0;
+    double fps = 24.0;
+    try {
+      double r = srcClip_->getFrameRate();
+      if (r > 0.0 && std::isfinite(r)) fps = r;
+    } catch (const std::exception&) {
+      try {
+        double r = getFrameRate();
+        if (r > 0.0 && std::isfinite(r)) fps = r;
+      } catch (const std::exception&) {
+        fps = 24.0;
+      }
+    }
 
     {
       std::ostringstream mj;
+      mj.imbue(std::locale::classic());
       mj << "{\n"
          << "  \"job_id\": \"" << jsonEscape(jobId) << "\",\n"
          << "  \"node_id\": \"" << jsonEscape(nodeId) << "\",\n"
@@ -1249,9 +1303,11 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       return;
     }
 
-    OfxRangeD range = srcClip_->getFrameRange();
-    int first = static_cast<int>(std::llround(range.min));
-    int last = static_cast<int>(std::llround(range.max));
+    int first = 0, last = -1;
+    if (!compRange(first, last)) {
+      pStatus_->setValue("No valid clip frame range to export.");
+      return;
+    }
     int wf = 0, wl = 0;
     pFirstFrame_->getValue(wf);
     pLastFrame_->getValue(wl);
@@ -1259,6 +1315,13 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       if (!ltxag::limitRange(first, last, wf, wl)) {
         pStatus_->setValue("Invalid First/Last Frame range for HDR EXR export.");
         return;
+      }
+    }
+    if (last > first) {
+      std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
+      if (!probeLast) {
+        std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+        if (probePrev) --last;
       }
     }
     if (last < first) {
