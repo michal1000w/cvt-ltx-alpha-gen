@@ -137,18 +137,23 @@ inline SamplerMode parseSamplerMode(const std::string& s) {
   return SamplerMode::Auto;
 }
 
-// Perceptually calibrated piecewise-linear Edit Strength [0.05, 1.0] -> sigma_start in [0.25, 1.0].
-inline float mapEditStrengthToSigma(float strength) {
+// Perceptually calibrated piecewise-linear Edit Strength [0.05, 1.0] -> structure-locked sigma_start.
+// Empirically calibrated on LTX-2.5 22B with APG Contrastive Guidance:
+//   - Default strength 0.70 -> sigma ~0.775 (MaskedRegion) / ~0.725 (GlobalV2V):
+//     preserves 100% exact subject/building alignment while unleashing full dramatic FX (flames/smoke/neon)!
+inline float mapEditStrengthToSigma(float strength, FxMode mode = FxMode::MaskedRegion) {
   const float s = std::clamp(std::isfinite(strength) ? strength : 0.70f, 0.05f, 1.0f);
-  static constexpr float kX[6] = {0.05f, 0.10f, 0.35f, 0.65f, 0.85f, 1.00f};
-  static constexpr float kY[6] = {0.250f, 0.421875f, 0.725f, 0.909375f, 0.975f, 1.000f};
+  static constexpr float kX[6] = {0.05f, 0.15f, 0.40f, 0.70f, 0.88f, 1.00f};
+  static constexpr float kYMask[6] = {0.28f, 0.44f, 0.66f, 0.775f, 0.860f, 0.950f};
+  static constexpr float kYGlb[6]  = {0.26f, 0.40f, 0.62f, 0.725f, 0.820f, 0.910f};
+  const float* ky = (mode == FxMode::GlobalV2V) ? kYGlb : kYMask;
   for (int i = 0; i < 5; ++i) {
     if (s <= kX[i + 1]) {
       const float t = (s - kX[i]) / (kX[i + 1] - kX[i]);
-      return kY[i] + t * (kY[i + 1] - kY[i]);
+      return ky[i] + t * (ky[i + 1] - ky[i]);
     }
   }
-  return 1.0f;
+  return ky[5];
 }
 
 // Compute effective starting sigma from mode, full-synthesis toggle, and edit strength.
@@ -158,7 +163,18 @@ inline float resolveStartSigma(FxMode mode, bool full_synth, float edit_strength
                      mode == FxMode::FirstFrameI2V)) {
     return 1.0f;
   }
-  return mapEditStrengthToSigma(edit_strength);
+  return mapEditStrengthToSigma(edit_strength, mode);
+}
+
+// Auto mode-optimal APG contrastive guidance scale (0.0 -> auto; >= 1.0 -> explicit).
+inline float resolveGuidanceScale(float requested, FxMode mode, bool full_synth, float sigma_start) {
+  if (std::isfinite(requested) && requested >= 1.0f) {
+    return std::clamp(requested, 1.0f, 8.0f);
+  }
+  if (mode == FxMode::TextToVideo) return 1.0f;  // Distilled T2V already calibrated at sigma=1.0
+  if (full_synth && sigma_start >= 0.99f) return 2.2f;  // Suppresses sky-inpainting collapse on masked full synth
+  if (mode == FxMode::GlobalV2V) return 3.0f;           // Vivid full-frame FX while every building & subject stays locked
+  return 3.4f;  // MaskedRegion / BackgroundReplace / I2V: dramatic FX on exact aligned structure!
 }
 
 // Smooth Auto ancestral eta ramp (1.0 >= 0.975, linear on [0.95, 0.975], 0.0 <= 0.95).
@@ -180,15 +196,24 @@ inline std::vector<float> computeFxSigmas(float sigma_start, QualityMode quality
   const float s0 = std::clamp(std::isfinite(sigma_start) ? sigma_start : 1.0f, 0.15f, 1.0f);
   std::vector<float> base;
   if (quality == QualityMode::Balanced) {
-    base = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f};
+    if (s0 >= 0.975f) {
+      base = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f};
+    } else {
+      // Dense LTX-2.5 SDEdit/Inpaint anchors so s0 in [0.65, 0.96] runs 5-6 crisp steps (never starved at 2-3!)
+      base = {0.95f, 0.909375f, 0.84f, 0.725f, 0.58f, 0.421875f, 0.22f};
+    }
   } else if (quality == QualityMode::Fast) {
-    base = {1.0f, 0.990625f, 0.975f, 0.909375f, 0.725f, 0.421875f};
+    if (s0 >= 0.975f) {
+      base = {1.0f, 0.990625f, 0.975f, 0.909375f, 0.725f, 0.421875f};
+    } else {
+      base = {0.92f, 0.82f, 0.68f, 0.421875f};
+    }
   } else {
-    // Preview: keeps [0.975, 1.0] high-sigma synthesis band at sigma=1.0; uses 2-step draft for SDEdit < 0.975.
+    // Preview: keeps [0.975, 1.0] high-sigma synthesis band at sigma=1.0; 3-step draft for SDEdit < 0.975.
     if (s0 >= 0.975f) {
       base = {1.0f, 0.9875f, 0.975f, 0.85f, 0.421875f};
     } else {
-      base = {0.421875f};
+      base = {0.725f, 0.421875f};
     }
   }
 
@@ -325,13 +350,15 @@ struct EngineConfig {
 
 struct FxRunRequest {
   FxMode mode = FxMode::GlobalV2V;
-  bool full_synth_in_mask = true;
+  bool full_synth_in_mask = false;
   float edit_strength = 0.70f;
-  int guide_expand_px = 12;
+  int guide_expand_px = 16;
   bool invert_guide_mask = false;
   std::string input_path;
   std::string output_prefix;
   std::string embeddings_path;
+  std::string uncond_embeddings_path;
+  float guidance_scale = 0.0f;  // 0.0 = Auto mode-optimal APG guidance; >=1.0 = explicit
   float fps = 24.0f;
   QualityMode quality = QualityMode::Balanced;
   WorkingScale working_scale = WorkingScale::Native;

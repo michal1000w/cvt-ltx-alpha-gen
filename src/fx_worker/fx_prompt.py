@@ -13,6 +13,7 @@ import os
 import secrets
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -23,7 +24,12 @@ import numpy as np
 
 from fx_enhance_cli import deterministic_expand
 
-PROMPT_CACHE_SCHEMA_VER = "ltxfx-prompt-v1"
+PROMPT_CACHE_SCHEMA_VER = "ltxfx-prompt-v3"
+FX_UNCOND_FILENAME = "emb_fx_uncond_v1.safetensors"
+FX_UNCOND_PROMPT = (
+    "unaltered calm scene, empty blank sky, missing subject, no visual effects, "
+    "static, blurry, distorted, low quality"
+)
 PROMPT_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB LRU cap
 PROMPT_CACHE_GRACE_SEC = 600.0  # Protect files modified within last 10 minutes
 MAX_RAW_PROMPT_BYTES = 4096
@@ -299,7 +305,7 @@ def _sweep_prompt_cache_locked(prompt_cache_dir: Path, max_bytes: int = PROMPT_C
     entries = []
     total = 0
     for p in prompt_cache_dir.iterdir():
-        if p.name.startswith(".") or ".tmp." in p.name:
+        if p.name.startswith(".") or ".tmp." in p.name or p.name == FX_UNCOND_FILENAME:
             continue
         if not p.is_file() or p.is_symlink():
             continue
@@ -324,6 +330,70 @@ def _sweep_prompt_cache_locked(prompt_cache_dir: Path, max_bytes: int = PROMPT_C
             pass
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create directory if needed and tighten to 0700 only if it is an owned non-symlink safe directory."""
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Refusing non-directory or symlink cache path: {path}")
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Refusing non-directory or symlink cache path: {path}")
+    resolved = str(path.resolve())
+    home_resolved = str(Path.home().resolve())
+    unsafe_dirs = ("/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", home_resolved)
+    if resolved not in unsafe_dirs and st.st_uid == os.getuid():
+        os.chmod(path, 0o700)
+
+
+def _is_valid_regular_file(path: Path, min_bytes: int = 1) -> bool:
+    """Single-syscall lstat check (never follows symlinks)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size >= min_bytes
+
+
+def _touch_regular_nofollow(path: Path) -> None:
+    """Update mtime safely without ever following a symlink."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            os.utime(fd, None)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _chmod_regular_nofollow(path: Path, mode: int, min_bytes: int = 1) -> None:
+    """Validate regular non-symlink file via O_NOFOLLOW fd and apply fchmod."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < min_bytes:
+            raise RuntimeError(f"Invalid temp artifact (not regular or too small): {path}")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _unlink_if_lexists(path: Path) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
 def resolve_fx_prompt_embedding(
     *,
     raw_prompt: str,
@@ -345,8 +415,7 @@ def resolve_fx_prompt_embedding(
     if not norm_raw:
         raise ValueError("Prompt cannot be empty")
 
-    prompt_cache_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(prompt_cache_dir, 0o700)
+    _ensure_private_dir(prompt_cache_dir)
 
     venv_py = model_dir / "runtime" / "ltx2-mlx" / ".venv" / "bin" / "python"
     lock_path = prompt_cache_dir / ".prompt_cache.lock"
@@ -364,14 +433,16 @@ def resolve_fx_prompt_embedding(
         if not auto_enhance:
             l1_hit = True
             final_prompt = norm_raw
-        elif l1_path.is_file() and not l1_path.is_symlink():
+        elif _is_valid_regular_file(l1_path, min_bytes=2):
             try:
-                cached = json.loads(l1_path.read_text(encoding="utf-8"))
+                fd_l1 = os.open(str(l1_path), os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd_l1, "r", encoding="utf-8") as fh:
+                    cached = json.loads(fh.read())
                 cand = sanitize_prompt_text(str(cached.get("enhanced_prompt", "")), MAX_ENHANCED_PROMPT_BYTES)
                 if cand:
                     final_prompt = cand
                     l1_hit = True
-                    os.utime(l1_path, None)
+                    _touch_regular_nofollow(l1_path)
             except Exception:
                 pass
 
@@ -426,10 +497,9 @@ def resolve_fx_prompt_embedding(
         l2_emb = prompt_cache_dir / f"emb_{l2_hash}.safetensors"
         l2_meta = prompt_cache_dir / f"emb_{l2_hash}.json"
 
-        if l2_emb.is_file() and not l2_emb.is_symlink() and l2_emb.stat().st_size > 1024:
-            os.utime(l2_emb, None)
-            if l2_meta.is_file():
-                os.utime(l2_meta, None)
+        if _is_valid_regular_file(l2_emb, min_bytes=1025):
+            _touch_regular_nofollow(l2_emb)
+            _touch_regular_nofollow(l2_meta)
             return final_prompt, l2_emb, l1_hit
 
         if not venv_py.is_file():
@@ -456,6 +526,7 @@ def resolve_fx_prompt_embedding(
                 timeout_sec=180.0,
                 is_cancelled=is_cancelled,
             )
+            _chmod_regular_nofollow(tmp_emb, 0o600, min_bytes=1025)
             # Atomic commit order: write .json FIRST, then commit .safetensors sentinel SECOND!
             _atomic_write_json_0600(
                 l2_meta,
@@ -466,18 +537,76 @@ def resolve_fx_prompt_embedding(
                     "ts": time.time(),
                 },
             )
-            os.chmod(tmp_emb, 0o600)
             os.replace(tmp_emb, l2_emb)
         except Exception:
-            try:
-                if tmp_emb.exists():
-                    tmp_emb.unlink()
-            except OSError:
-                pass
+            _unlink_if_lexists(tmp_emb)
             raise
 
         _sweep_prompt_cache_locked(prompt_cache_dir)
         return final_prompt, l2_emb, False
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def ensure_fx_uncond_embedding(
+    *,
+    model_dir: Path,
+    prompt_cache_dir: Path,
+    worker_dir: Path,
+    sock_path: Path,
+    is_cancelled: Callable[[], bool],
+    emit_info: Callable[[str], None] | None = None,
+) -> Path:
+    """Ensure the universal cached VFX negative embedding exists for APG Contrastive Guidance.
+
+    Encoded ONCE via Gemma-4 12B and reused at 0 ms on every subsequent run.
+    """
+    _ensure_private_dir(prompt_cache_dir)
+    target = prompt_cache_dir / FX_UNCOND_FILENAME
+    if _is_valid_regular_file(target, min_bytes=1025):
+        return target
+
+    venv_py = model_dir / "runtime" / "ltx2-mlx" / ".venv" / "bin" / "python"
+    if not venv_py.is_file():
+        raise RuntimeError(f"Missing LTX-2.5 MLX Python environment at {venv_py}")
+
+    lock_path = prompt_cache_dir / ".prompt_cache.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if _is_valid_regular_file(target, min_bytes=1025):
+            return target
+        if os.path.lexists(target):
+            # Refuse to follow symlink or leave corrupt stub behind
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(f"Refusing symlinked uncond embedding path: {target}")
+
+        maybe_unload_daemon_before_gemma(sock_path, emit_info)
+        if emit_info:
+            emit_info("Caching universal LTX-2.5 APG guidance baseline (one-time)...")
+
+        tmp_emb = prompt_cache_dir / f".tmp.{os.getpid()}.{secrets.token_hex(6)}_{FX_UNCOND_FILENAME}"
+        try:
+            _run_cancellable_json_child(
+                [str(venv_py), "-I", "-B", str(worker_dir / "fx_encode_cli.py")],
+                {
+                    "final_prompt": FX_UNCOND_PROMPT,
+                    "model_dir": str(model_dir),
+                    "out_tmp_path": str(tmp_emb),
+                },
+                timeout_sec=180.0,
+                is_cancelled=is_cancelled,
+            )
+            _chmod_regular_nofollow(tmp_emb, 0o600, min_bytes=1025)
+            os.replace(tmp_emb, target)
+        except Exception:
+            _unlink_if_lexists(tmp_emb)
+            raise
+        return target
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)

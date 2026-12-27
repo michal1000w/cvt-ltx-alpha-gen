@@ -43,6 +43,8 @@ class FxEngine {
 
   std::string loaded_embeddings_key_;
   mx::array prompt_embeds_{0.0f};
+  std::string loaded_uncond_key_;
+  mx::array uncond_embeds_{0.0f};
   FxVaeEncoder vae_encoder_;
   FxVaeDecoder vae_decoder_;
   FxVideoDit dit_;

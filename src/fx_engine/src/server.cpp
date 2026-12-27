@@ -643,14 +643,14 @@ int runSocketServer(
       if (!sm_s.empty() && !isValidSamplerMode(sm_s)) throw std::invalid_argument("Invalid sampler: " + sm_s);
       if (!sm_s.empty()) req.sampler = parseSamplerMode(sm_s);
 
-      req.full_synth_in_mask = getBool("full_synth_in_mask", true);
+      req.full_synth_in_mask = getBool("full_synth_in_mask", false);
       const double es = getNum("edit_strength", 0.70);
       if (!std::isfinite(es) || es < 0.05 || es > 1.0) {
         throw std::invalid_argument("edit_strength must be in [0.05, 1.0]");
       }
       req.edit_strength = static_cast<float>(es);
 
-      const double ge = getNum("guide_expand_px", 12.0);
+      const double ge = getNum("guide_expand_px", 16.0);
       if (!std::isfinite(ge) || ge < -64.0 || ge > 128.0) {
         throw std::invalid_argument("guide_expand_px must be in [-64, 128]");
       }
@@ -674,6 +674,12 @@ int runSocketServer(
       req.input_path = getStr("input");
       req.output_prefix = getStr("output_prefix");
       req.embeddings_path = getStr("embeddings");
+      req.uncond_embeddings_path = getStr("uncond_embeddings", false);
+      const double gs = getNum("guidance_scale", 0.0);
+      if (!std::isfinite(gs) || (gs != 0.0 && (gs < 1.0 || gs > 8.0))) {
+        throw std::invalid_argument("guidance_scale must be 0.0 (auto) or in [1.0, 8.0]");
+      }
+      req.guidance_scale = static_cast<float>(gs);
 
       if (base_config.staging_dir.empty() ||
           !isSafeStagedPath(req.input_path, base_config.staging_dir, /*check_no_symlink=*/true)) {
@@ -685,6 +691,10 @@ int runSocketServer(
       }
       if (!isSafePromptEmbeddingPath(req.embeddings_path, base_config.prompt_cache_dir, base_config.model_dir)) {
         throw std::invalid_argument("Unsafe embeddings path (must be regular non-symlink .safetensors in prompt-cache): " + req.embeddings_path);
+      }
+      if (!req.uncond_embeddings_path.empty() &&
+          !isSafePromptEmbeddingPath(req.uncond_embeddings_path, base_config.prompt_cache_dir, base_config.model_dir)) {
+        throw std::invalid_argument("Unsafe uncond_embeddings path: " + req.uncond_embeddings_path);
       }
 
       auto ch_it = o.find("chunks");

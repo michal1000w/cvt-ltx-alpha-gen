@@ -27,7 +27,7 @@ WORKER_DIR = Path(__file__).resolve().parent
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
-from fx_prompt import analyze_scene_telemetry, resolve_fx_prompt_embedding
+from fx_prompt import analyze_scene_telemetry, ensure_fx_uncond_embedding, resolve_fx_prompt_embedding
 from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_cache, write_cached_fx_frame
 from ltxfx_worker.oslayer import ProgressWindow, atomic_write_json, is_valid_hex_id, pid_alive, show_dialog
 from ltxfx_worker.transport import (
@@ -420,20 +420,36 @@ def main() -> int:
             is_cancelled=progress.cancelled,
             emit_info=lambda m: (progress.log(m), progress.update(frac=0.08 if "Enhanc" in m else 0.14, status=m)),
         )
+        progress.log(f"Enhanced prompt (cache_hit={cache_hit}): {final_prompt}")
+
+        uncond_emb_path: Path | None = None
+        req_guidance = float(cfg.get("guidance_scale", 0.0))
+        if fx_mode != "text_to_video" or req_guidance > 1.01:
+            uncond_emb_path = ensure_fx_uncond_embedding(
+                model_dir=model_dir,
+                prompt_cache_dir=prompt_cache_dir,
+                worker_dir=WORKER_DIR,
+                sock_path=sock_path,
+                is_cancelled=progress.cancelled,
+                emit_info=lambda m: (progress.log(m), progress.update(frac=0.16, status=m)),
+            )
+
         progress.update(
             enhanced_prompt=final_prompt,
             frac=0.18,
             status="Prompt cached (0ms); preparing LTX-2.5 engine..." if cache_hit else "Prompt encoded; preparing LTX-2.5 engine...",
         )
-        progress.log(f"Enhanced prompt (cache_hit={cache_hit}): {final_prompt}")
 
         if progress.cancelled():
             raise RuntimeError("cancelled")
 
-        # 3. Plan exact causal-overlap sequential chunks
+        # 3. Plan exact causal-overlap sequential chunks (cap against BOTH working AND native orig dims for 8K safety!)
         work_h, work_w = _compute_effective_work_res(h, w, str(cfg.get("working_scale", "native")))
         req_chunk_len = int(cfg.get("chunk_frames", 0))
-        chunk_len = clamp_fx_chunk_frames(req_chunk_len, work_h, work_w)
+        chunk_len = min(
+            clamp_fx_chunk_frames(req_chunk_len, work_h, work_w),
+            clamp_fx_chunk_frames(req_chunk_len, h, w),
+        )
         chunks = plan_fx_chunks(n_frames, chunk_len, overlap=9)
         progress.log(f"Chunk plan: work={work_w}x{work_h}, chunk_len={chunk_len}, chunks={chunks}")
 
@@ -451,13 +467,14 @@ def main() -> int:
         # 5. Send JSON request over AF_UNIX socket & stream chunk completions (thumbnails streamed 1 frame at a time!)
         req_obj = {
             "fx_mode": fx_mode,
-            "full_synth_in_mask": bool(cfg.get("full_synth_in_mask", True)),
+            "full_synth_in_mask": bool(cfg.get("full_synth_in_mask", False)),
             "edit_strength": float(cfg.get("edit_strength", 0.70)),
-            "guide_expand_px": int(cfg.get("guide_expand_px", 12)),
+            "guide_expand_px": int(cfg.get("guide_expand_px", 16)),
             "invert_guide_mask": invert_guide,
             "input": str(input_bin),
             "output_prefix": str(out_prefix),
             "embeddings": str(emb_path),
+            "guidance_scale": float(cfg.get("guidance_scale", 0.0)),
             "fps": float(cfg.get("fps", 24.0)),
             "quality": str(cfg.get("quality", "balanced")),
             "working_scale": str(cfg.get("working_scale", "native")),
@@ -467,6 +484,8 @@ def main() -> int:
             "unload_after": bool(cfg.get("unload_after", True)),
             "chunks": chunks,
         }
+        if uncond_emb_path is not None:
+            req_obj["uncond_embeddings"] = str(uncond_emb_path)
 
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(30.0)

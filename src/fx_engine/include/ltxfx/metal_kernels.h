@@ -173,4 +173,15 @@ mx::array fusedEulerAncestralMaskedStepMetal(
     float c_x0,
     float c_noise);
 
+// Single-pass SIMD-reduced Adaptive Projected Guidance (APG, MathMode::Safe):
+// Decomposes diff = v_cond - v_uncond into parallel (damped by par_weight) + orthogonal (1.0x),
+// soft-caps ||diff_apg|| <= norm_cap * ||v_cond||, and returns v_cond + (guidance - 1) * diff_apg.
+// v_cond, v_uncond: (N, 128) bf16 -> (N, 128) bf16.
+mx::array fusedApgGuidedVelocityMetal(
+    const mx::array& v_cond_bf16,
+    const mx::array& v_uncond_bf16,
+    float guidance_scale,
+    float par_weight = 0.25f,
+    float norm_cap = 2.2f);
+
 }  // namespace ltxfx

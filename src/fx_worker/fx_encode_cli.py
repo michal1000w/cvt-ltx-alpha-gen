@@ -52,8 +52,18 @@ def main() -> int:
             if not bool(mx.all(mx.isfinite(video_bf16)).item()):
                 raise RuntimeError("Gemma-4 produced non-finite prompt embeddings")
 
-            mx.save_safetensors(str(out_tmp), {"video_context": video_bf16})
-            os.chmod(out_tmp, 0o600)
+            if os.path.lexists(out_tmp):
+                raise RuntimeError(f"Refusing to overwrite existing temp file: {out_tmp}")
+            old_umask = os.umask(0o077)
+            try:
+                mx.save_safetensors(str(out_tmp), {"video_context": video_bf16})
+            finally:
+                os.umask(old_umask)
+            fd = os.open(str(out_tmp), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
             shape_list = list(video_bf16.shape)
         finally:
             try:

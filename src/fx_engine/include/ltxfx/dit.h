@@ -106,7 +106,9 @@ class FxVideoDit {
       float fps,
       uint64_t seed,
       const std::function<void(int, int)>& on_step = nullptr,
-      const CancelFn& is_cancelled = nullptr) const;
+      const CancelFn& is_cancelled = nullptr,
+      const mx::array* uncond_text = nullptr,
+      float guidance_scale = 1.0f) const;
 
  private:
   static std::pair<mx::array, mx::array> runAdaLnFp32(

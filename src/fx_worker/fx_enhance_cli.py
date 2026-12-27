@@ -35,34 +35,32 @@ def deterministic_expand(raw_prompt: str, fx_mode: str, telemetry: dict) -> str:
 
     if fx_mode == "text_to_video":
         return (
-            f"A cinematic wide shot featuring {clean_body}. Rich surface textures, physically accurate light and shadow, "
-            f"natural atmospheric depth, and smooth continuous camera movement unfold with crisp photorealistic detail "
-            f"and subtle filmic grain."
+            f"A dramatic photorealistic cinematic wide shot showcasing {clean_body} in vivid, unmistakable detail. "
+            f"Rich physical textures, natural light interaction, realistic atmospheric depth, and smooth continuous "
+            f"camera movement unfold with crisp filmic realism."
         )
     if fx_mode == "background_replace":
         return (
-            f"A photorealistic film shot with {motion} and {lighting} in a {warmth} palette. "
-            f"Behind the foreground subject stretches {clean_body}, rendered with consistent perspective, matching "
-            f"lighting direction, natural atmospheric haze, subtle edge spill, and realistic depth of field."
+            f"Behind the intact foreground subject stretches {clean_body}, rendered vividly with realistic scale, "
+            f"natural perspective, and atmospheric depth. Consistent lighting direction, subtle edge spill, and "
+            f"{motion} blend the new environment seamlessly into the live-action plate."
         )
     if fx_mode == "masked_region":
-        loc = f"In the {mask_desc} of the scene, " if mask_desc else "Within the scene, "
         return (
-            f"A photorealistic live-action shot with {motion}, {lighting}, and a {warmth} palette. "
-            f"{loc}{clean_body} appears seamlessly integrated into the environment, casting natural shadows and "
-            f"realistic reflections onto surrounding surfaces with matching camera grain and lens focus."
+            f"The existing subject in the live-action footage remains intact in exact position and shape while vividly "
+            f"featuring {clean_body} at full dramatic visual intensity. Dynamic lighting, glowing highlights, natural "
+            f"shadows, and realistic motion integrate seamlessly with the surrounding plate and {motion}."
         )
     if fx_mode == "first_frame_i2v":
         return (
-            f"Continuing seamlessly from the opening frame with {lighting} and a {warmth} palette, {clean_body} "
-            f"unfolds with fluid physically grounded motion, consistent lighting, natural reflections, and crisp "
-            f"filmic realism."
+            f"Continuing seamlessly from the exact opening frame, {clean_body} unfolds vividly with fluid physically "
+            f"grounded motion, natural lighting and reflections, and crisp photorealistic film texture."
         )
     # global_v2v
     return (
-        f"A photorealistic live-action shot with {motion}, re-lit and styled as {clean_body}. "
-        f"Every architectural line, surface, and motion follows the original scene geometry naturally with "
-        f"physically believable shadows, reflections, atmospheric depth, and clean cinematic film texture."
+        f"The exact scene, buildings, subjects, and camera layout remain locked in place while dramatically "
+        f"transformed into {clean_body} at full cinematic visual intensity. Physically believable light, reflections, "
+        f"shadows, atmospheric particles, and {motion} preserve crisp photorealistic live-action realism."
     )
 
 
@@ -77,37 +75,58 @@ def enhance_with_qwen(raw_prompt: str, fx_mode: str, telemetry: dict, enhancer_d
         return None
 
     model, tokenizer = load(str(enhancer_dir), tokenizer_config={"local_files_only": True})
-    sys_prompt = (
-        "You are an expert VFX supervisor writing a direct video description prompt for the LTX-2.5 video model. "
-        "Convert the short VFX idea inside <user_request> into ONE single flowing cinematic paragraph "
-        "(4 to 5 sentences, present tense, plain prose only, no markdown, no bullets, no headings, no quotes). "
-        "CRITICAL RULE: Describe ONLY the final visible scene as filmed directly on camera. NEVER use editing "
-        "meta-verbs such as 'replaces', 'adds', 'removes', 'transforms', 'edits', or 'capture'. "
-        "Specify concrete physical textures, light direction, shadows, reflections, atmospheric depth, "
-        "camera continuity, and natural photorealistic film texture."
-    )
+    if fx_mode == "text_to_video":
+        sys_prompt = (
+            "You are an expert Hollywood cinematographer writing a direct video generation prompt for LTX-2.5. "
+            "Convert the short idea inside <user_request> into ONE punchy, vivid cinematic paragraph "
+            "(3 to 4 sentences, present tense, plain prose only, no markdown, no bullets, no headings, no quotes). "
+            "Describe the complete visible scene directly on camera with concrete physical textures, dramatic lighting, "
+            "atmospheric depth, natural motion, and photorealistic film texture. NEVER use editing meta-verbs."
+        )
+    else:
+        sys_prompt = (
+            "You are an expert Hollywood VFX supervisor writing a direct video generation prompt for LTX-2.5. "
+            "Convert the short user VFX request inside <user_request> into ONE punchy, vivid cinematic paragraph "
+            "(3 to 4 sentences, present tense, plain prose only, no markdown, no bullets, no headings, no quotes). "
+            "STRICT RULES:\n"
+            "1. VFX-FIRST INTENSITY: Sentence 1 MUST immediately and vividly describe the exact visual effect requested "
+            "by the user at FULL dramatic intensity (e.g. roaring flames, thick billowing black smoke, glowing neon lights, "
+            "dense falling snow). NEVER dilute, soften, or bury the user's effect behind generic weather or daylight filler.\n"
+            "2. ZERO HALLUCINATED OBJECTS OR MATERIALS: NEVER invent buildings, skyscrapers, vehicles, cars, taxis, people, "
+            "or specific material types that the user did NOT explicitly ask for (e.g. NEVER add 'skyscrapers', 'taxis', "
+            "'cars', 'steel', or 'wet metal and glass' unless written in <user_request>). Refer only to 'the existing "
+            "buildings', 'the existing tower', 'the existing street', or 'the existing subject' so the real footage's "
+            "architecture and people remain 100% unchanged underneath the effect.\n"
+            "3. STRICT ALIGNMENT: Explicitly keep the exact existing architecture, windows, silhouette, and camera framing "
+            "intact while the requested visual effect erupts from, coats, illuminates, or envelops them.\n"
+            "4. NO META-VERBS: Describe only the final visible filmed scene directly on camera (never write 'replaces', "
+            "'adds', 'removes', 'transforms', 'edits', or 'captures')."
+        )
     mode_hint = {
-        "masked_region": "Localized VFX element seamlessly integrated into the live-action plate",
-        "background_replace": "Foreground subject preserved in front of the new background environment",
-        "global_v2v": "Whole-frame video-to-video environment/lighting/style change preserving layout and motion",
+        "masked_region": "Localized VFX applied directly to the existing subject inside the plate (preserve exact subject structure & silhouette, let the requested FX shine at full intensity)",
+        "background_replace": "Foreground subject preserved intact in front of the new background environment",
+        "global_v2v": "Whole-frame video-to-video scene/lighting/weather/style change keeping all existing buildings, subjects, and camera layout locked in place",
         "first_frame_i2v": "Continuous live-action animation starting directly from the opening frame",
         "text_to_video": "Complete standalone cinematic scene generated from scratch",
     }.get(fx_mode, "Live-action video VFX shot")
 
     ctx_parts = [
         f"Shot type: {mode_hint}",
-        f"Plate lighting: {telemetry.get('lighting', 'natural')}",
-        f"Color tone: {telemetry.get('warmth', 'balanced')}",
         f"Camera motion: {telemetry.get('motion', 'steady')}",
     ]
-    if telemetry.get("mask_desc"):
-        ctx_parts.append(f"Active region: {telemetry['mask_desc']}")
+    # Only include ambient plate lighting for non-localized modes or as secondary backdrop context
+    # so overcast daylight never suppresses glowing fire/neon/energy FX!
+    if fx_mode in ("background_replace", "first_frame_i2v"):
+        ctx_parts.append(f"Ambient plate lighting: {telemetry.get('lighting', 'natural')}")
+        ctx_parts.append(f"Ambient color tone: {telemetry.get('warmth', 'balanced')}")
+    elif fx_mode == "masked_region":
+        ctx_parts.append(f"Surrounding backdrop (secondary; do NOT tone down FX brightness): {telemetry.get('lighting', 'natural')}")
 
     safe_raw = re.sub(r"</?user_request>", "", raw_prompt, flags=re.IGNORECASE).strip()
     user_msg = (
-        "Scene telemetry:\n- " + "\n- ".join(ctx_parts) + "\n\n"
+        "Shot context:\n- " + "\n- ".join(ctx_parts) + "\n\n"
         f"<user_request>\n{safe_raw}\n</user_request>\n\n"
-        "Write the single-paragraph LTX-2.5 scene description:"
+        "Write the punchy 3-4 sentence LTX-2.5 VFX scene description:"
     )
     msgs = [
         {"role": "system", "content": sys_prompt},
@@ -116,7 +135,7 @@ def enhance_with_qwen(raw_prompt: str, fx_mode: str, telemetry: dict, enhancer_d
     chat_prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     # Strictly greedy (temp=0.0) for 100% deterministic prompt caching!
     sampler = make_sampler(temp=0.0)
-    out = generate(model, tokenizer, prompt=chat_prompt, max_tokens=180, sampler=sampler, verbose=False)
+    out = generate(model, tokenizer, prompt=chat_prompt, max_tokens=140, sampler=sampler, verbose=False)
     del model, tokenizer
     mx.clear_cache()
 
@@ -136,14 +155,15 @@ def main() -> int:
         raw_prompt = str(payload.get("raw_prompt", "")).strip()
         fx_mode = str(payload.get("fx_mode", "global_v2v"))
         telemetry = dict(payload.get("telemetry", {}))
-        enhancer_dir = Path(str(payload.get("enhancer_dir", "")))
+        raw_enh_dir = str(payload.get("enhancer_dir", "")).strip()
+        enhancer_dir = Path(raw_enh_dir) if raw_enh_dir else None
 
         if not raw_prompt:
             raise ValueError("Empty raw_prompt")
 
         enhanced = None
         used_llm = False
-        if enhancer_dir and enhancer_dir.is_dir():
+        if enhancer_dir is not None and enhancer_dir.is_dir():
             enhanced = enhance_with_qwen(raw_prompt, fx_mode, telemetry, enhancer_dir)
             used_llm = enhanced is not None
 

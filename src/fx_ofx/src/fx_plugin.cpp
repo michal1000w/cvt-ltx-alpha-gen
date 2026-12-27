@@ -66,7 +66,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.fx";
 constexpr const char* kPluginLabel = "LTX-FX";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v1";
+constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v2";
 constexpr const char* kDummyVersion = "ltx-fx-dummy-1.0";
 
 // Clip names (AlphaMask avoids Fusion Studio's built-in reserved "EffectMask" pin!)
@@ -86,7 +86,7 @@ const char* const kFxModeNames[] = {
 
 const char* const kMaskGenModeNames[] = {
     "Generate New / Replace (Full Synthesis)",
-    "Modify Existing (Use AI Strength)",
+    "Guided Edit / Transform (Aligned, Recommended)",
 };
 
 const char* const kQualityNames[] = {
@@ -558,19 +558,27 @@ inline void mapMaskCoord(
   my_out = static_cast<int>(std::floor(my1 + v * mh));
 }
 
+inline bool isStandardFullFrameRaster(int w, int h) {
+  auto match = [&](int rw, int rh) {
+    return (w == rw && h == rh) || (w == rh && h == rw);
+  };
+  return match(1280, 720) || match(1920, 1080) || match(2048, 1080) || match(2048, 1152) ||
+         match(2560, 1440) || match(3840, 2160) || match(4096, 2160) || match(5120, 2880) ||
+         match(6144, 3456) || match(7680, 4320);
+}
+
 inline bool shouldUseUvRemap(const OfxRectI& src_rod, const OfxRectI& mask_rod) {
   const int sw = src_rod.x2 - src_rod.x1;
   const int sh = src_rod.y2 - src_rod.y1;
   const int mw = mask_rod.x2 - mask_rod.x1;
   const int mh = mask_rod.y2 - mask_rod.y1;
   if (mw <= 0 || mh <= 0 || (mw == sw && mh == sh)) return false;
-  // If mask_rod starts at origin (0,0) like a distinct full-frame format (e.g. 1080p vs 4K), UV-remap;
-  // if mask_rod is a trimmed sub-box inside src_rod (Fusion Polygon/BSpline DoD), sample canonical coords!
+  // If mask_rod starts at origin (0,0) like a distinct full-frame format (e.g. 1080p Polygon on 4K/2.39:1),
+  // UV-remap; trimmed Fusion Polygon/BSpline DoD sub-rects stay in canonical coordinates!
   if (mask_rod.x1 == 0 && mask_rod.y1 == 0 && (mw != sw || mh != sh)) {
-    // Check if it's a standard aspect-matched format (not a corner-aligned tiny DoD)
     const double ar_s = static_cast<double>(sw) / std::max(1, sh);
     const double ar_m = static_cast<double>(mw) / std::max(1, mh);
-    if (std::abs(ar_s - ar_m) < 0.08) return true;
+    if ((mw > sw || mh > sh) || isStandardFullFrameRaster(mw, mh) || std::abs(ar_s - ar_m) < 0.08) return true;
   }
   return false;
 }
@@ -947,17 +955,22 @@ class LtxFxPlugin : public OFX::ImageEffect {
 
   void getRegionsOfInterest(const OFX::RegionsOfInterestArguments& args, OFX::RegionOfInterestSetter& rois) override {
     const int view_mode = getChoice(pViewMode_);
-    const int a_exp = std::abs(getInt(pAlphaExpand_));
-    const int a_fea = std::max(0, getInt(pAlphaFeather_));
-    const int g_exp = std::abs(getInt(pGuideExpand_));
+    const int g_exp_raw = getInt(pGuideExpand_);
+    const int g_exp = std::abs(g_exp_raw);
+    const std::string resolved_mode = resolveEffectiveFxMode();
+    const bool has_alpha_clip = (alphaClip_ && alphaClip_->isConnected());
+    const bool masked_auto_guide_fallback =
+        (view_mode != 2 && resolved_mode == "masked_region" && getChoice(pAlphaSource_) == 0 && !has_alpha_clip);
+    const int eff_a_exp = std::abs(getInt(pAlphaExpand_) + (masked_auto_guide_fallback ? std::max(0, g_exp_raw) : 0));
+    const int eff_a_fea = std::max(0, std::max(getInt(pAlphaFeather_), masked_auto_guide_fallback ? 16 : 0));
     const double ecm = getDbl(pEdgeColorMatch_);
     const double rsx = std::max(0.05, args.renderScale.x);
     const double rsy = std::max(0.05, args.renderScale.y);
 
-    const double pad_ax = static_cast<double>(a_exp + 2 * a_fea + 4) / rsx;
-    const double pad_ay = static_cast<double>(a_exp + 2 * a_fea + 4) / rsy;
-    const double pad_gx = static_cast<double>(std::max(a_exp + 2 * a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsx;
-    const double pad_gy = static_cast<double>(std::max(a_exp + 2 * a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsy;
+    const double pad_ax = static_cast<double>(eff_a_exp + 2 * eff_a_fea + 4) / rsx;
+    const double pad_ay = static_cast<double>(eff_a_exp + 2 * eff_a_fea + 4) / rsy;
+    const double pad_gx = static_cast<double>(std::max(eff_a_exp + 2 * eff_a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsx;
+    const double pad_gy = static_cast<double>(std::max(eff_a_exp + 2 * eff_a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsy;
 
     OfxRectD src_rod{};
     const bool has_rod = safeGetSourceRod(args.time, src_rod);
@@ -967,25 +980,58 @@ class LtxFxPlugin : public OFX::ImageEffect {
       return {r.x1 - px, r.y1 - py, r.x2 + px, r.y2 + py};
     };
 
+    auto setMaskClipRoi = [&](OFX::Clip* c, double pad_x, double pad_y) {
+      if (!c || !c->isConnected()) return;
+      OfxRectD req_src = need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_x, pad_y);
+      if (has_rod) {
+        try {
+          double qt = args.time;
+          OfxRangeD fr = c->getFrameRange();
+          if (fr.max >= fr.min && std::abs(fr.max - fr.min) < 0.5) qt = fr.min;
+          OfxRectD m_rod = c->getRegionOfDefinition(qt);
+          if (m_rod.x2 > m_rod.x1 && m_rod.y2 > m_rod.y1 && shouldUseUvRemap(rectDToI(src_rod), rectDToI(m_rod))) {
+            if (need_full_rod) {
+              rois.setRegionOfInterest(*c, m_rod);
+              return;
+            }
+            const double sw = std::max(1.0, src_rod.x2 - src_rod.x1);
+            const double sh = std::max(1.0, src_rod.y2 - src_rod.y1);
+            const double mw = m_rod.x2 - m_rod.x1;
+            const double mh = m_rod.y2 - m_rod.y1;
+            const double u1 = std::max(0.0, std::min(1.0, (req_src.x1 - src_rod.x1) / sw));
+            const double v1 = std::max(0.0, std::min(1.0, (req_src.y1 - src_rod.y1) / sh));
+            const double u2 = std::max(0.0, std::min(1.0, (req_src.x2 - src_rod.x1) / sw));
+            const double v2 = std::max(0.0, std::min(1.0, (req_src.y2 - src_rod.y1) / sh));
+            OfxRectD mapped = {
+                m_rod.x1 + u1 * mw - 2.0,
+                m_rod.y1 + v1 * mh - 2.0,
+                m_rod.x1 + u2 * mw + 2.0,
+                m_rod.y1 + v2 * mh + 2.0,
+            };
+            rois.setRegionOfInterest(*c, mapped);
+            return;
+          }
+        } catch (...) {}
+      }
+      rois.setRegionOfInterest(*c, req_src);
+    };
+
     if (srcClip_ && srcClip_->isConnected()) {
       const int asrc = getChoice(pAlphaSource_);
+      const int gsrc = getChoice(pGuideSource_);
+      const bool need_src_alpha_pad =
+          (asrc == 3) || (view_mode == 2 && (gsrc == 2 || gsrc == 0));
       if (need_full_rod) {
         rois.setRegionOfInterest(*srcClip_, src_rod);
-      } else if (asrc == 3) {
-        rois.setRegionOfInterest(*srcClip_, padRect(args.regionOfInterest, pad_ax, pad_ay));
+      } else if (need_src_alpha_pad) {
+        rois.setRegionOfInterest(*srcClip_, padRect(args.regionOfInterest, std::max(pad_ax, pad_gx), std::max(pad_ay, pad_gy)));
       } else {
         rois.setRegionOfInterest(*srcClip_, args.regionOfInterest);
       }
     }
-    if (alphaClip_ && alphaClip_->isConnected()) {
-      rois.setRegionOfInterest(*alphaClip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_ax, pad_ay));
-    }
-    if (guide1Clip_ && guide1Clip_->isConnected()) {
-      rois.setRegionOfInterest(*guide1Clip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_gx, pad_gy));
-    }
-    if (guide2Clip_ && guide2Clip_->isConnected()) {
-      rois.setRegionOfInterest(*guide2Clip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_gx, pad_gy));
-    }
+    setMaskClipRoi(alphaClip_, pad_ax, pad_ay);
+    setMaskClipRoi(guide1Clip_, pad_gx, pad_gy);
+    setMaskClipRoi(guide2Clip_, pad_gx, pad_gy);
   }
 
   void changedClip(const OFX::InstanceChangedArgs&, const std::string&) override {
@@ -1211,8 +1257,17 @@ class LtxFxPlugin : public OFX::ImageEffect {
     }
 
     // Real-time O(1) van Herk expand/erode + row-major 2-pass box feather (zero-alloc bypass when 0,0!)
-    const int req_exp = (view_mode == 2) ? getInt(pGuideExpand_) : getInt(pAlphaExpand_);
-    const int req_fea = (view_mode == 2) ? 0 : std::max(0, getInt(pAlphaFeather_));
+    // When MaskedRegion falls back to GuideMask automatically (no dedicated AlphaMask clip), include GuideMask
+    // expand + smooth 16px feather so flames/glow/smoke expanding past a tight GuideMask are never clipped,
+    // while keeping BackgroundReplace and explicit AlphaMask cutouts razor-clean at (0, 8)!
+    const bool masked_auto_guide_fallback =
+        (view_mode != 2 && resolved_mode == "masked_region" && a_src_param == 0 && !am && alpha_src_resolved == 1);
+    const int req_exp = (view_mode == 2)
+        ? getInt(pGuideExpand_)
+        : (getInt(pAlphaExpand_) + (masked_auto_guide_fallback ? std::max(0, getInt(pGuideExpand_)) : 0));
+    const int req_fea = (view_mode == 2)
+        ? 0
+        : std::max(0, std::max(getInt(pAlphaFeather_), masked_auto_guide_fallback ? 16 : 0));
     const int exp_rx = static_cast<int>(std::lround(req_exp * args.renderScale.x));
     const int exp_ry = static_cast<int>(std::lround(req_exp * args.renderScale.y));
     const int fea_rx = static_cast<int>(std::lround(req_fea * args.renderScale.x));
@@ -1224,20 +1279,29 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const bool need_mask_buf =
         (alpha_src_resolved != 3) && (exp_rx != 0 || exp_ry != 0 || fea_rx > 0 || fea_ry > 0);
 
+    // Edge-clamp sample coordinates to scaled src_rod so OOB feather padding never injects fake 1.0 Source Alpha
+    // borders or erodes BackgroundReplace subjects touching frame edges (while still sampling real neighbor tiles!).
+    const int rod_min_x = static_cast<int>(std::floor(src_rod.x1 * rsx_safe));
+    const int rod_min_y = static_cast<int>(std::floor(src_rod.y1 * rsy_safe));
+    const int rod_max_x = std::max(rod_min_x, static_cast<int>(std::ceil(src_rod.x2 * rsx_safe)) - 1);
+    const int rod_max_y = std::max(rod_min_y, static_cast<int>(std::ceil(src_rod.y2 * rsy_safe)) - 1);
+
     auto sampleMaskAt = [&](int sx, int sy) -> float {
+      const int cx = std::max(rod_min_x, std::min(rod_max_x, sx));
+      const int cy = std::max(rod_min_y, std::min(rod_max_y, sy));
       float mv = 1.0f;
       if (alpha_src_resolved == 0 && am) {
         int mx, my;
-        mapMaskCoord(sx, sy, src_rod, am_rod, uv_am, rsx_safe, rsy_safe, mx, my);
+        mapMaskCoord(cx, cy, src_rod, am_rod, uv_am, rsx_safe, rsy_safe, mx, my);
         mv = readRawMaskPixel(am.get(), mx, my, a_ch_mode, av_am);
       } else if (alpha_src_resolved == 1) {
         float m1 = 0.0f, m2 = 0.0f;
-        if (g1) { int mx, my; mapMaskCoord(sx, sy, src_rod, g1_rod, uv_g1, rsx_safe, rsy_safe, mx, my); m1 = readRawMaskPixel(g1.get(), mx, my, g_ch_mode, av_g1); }
-        if (g2) { int mx, my; mapMaskCoord(sx, sy, src_rod, g2_rod, uv_g2, rsx_safe, rsy_safe, mx, my); m2 = readRawMaskPixel(g2.get(), mx, my, g_ch_mode, av_g2); }
+        if (g1) { int mx, my; mapMaskCoord(cx, cy, src_rod, g1_rod, uv_g1, rsx_safe, rsy_safe, mx, my); m1 = readRawMaskPixel(g1.get(), mx, my, g_ch_mode, av_g1); }
+        if (g2) { int mx, my; mapMaskCoord(cx, cy, src_rod, g2_rod, uv_g2, rsx_safe, rsy_safe, mx, my); m2 = readRawMaskPixel(g2.get(), mx, my, g_ch_mode, av_g2); }
         mv = std::max(m1, m2);
       } else if (alpha_src_resolved == 2) {
         float r, g, b, a;
-        readSrcRgbaPixel(src.get(), sx, sy, r, g, b, a);
+        readSrcRgbaPixel(src.get(), cx, cy, r, g, b, a);
         mv = a;
       }
       if (eff_invert) mv = 1.0f - mv;
@@ -1362,15 +1426,15 @@ class LtxFxPlugin : public OFX::ImageEffect {
 
  private:
   void updateDynamicUiState() {
-    const int mode = getChoice(pFxMode_);
+    const std::string eff_mode = resolveEffectiveFxMode();
     const int gen_mode = getChoice(pMaskGenMode_);
-    const bool has_guide = (guide1Clip_ && guide1Clip_->isConnected()) || (guide2Clip_ && guide2Clip_->isConnected());
-    const bool is_t2v = (mode == 5);
-    const bool is_masked_or_i2v = (mode == 1 || mode == 2 || mode == 4 || (mode == 0 && has_guide));
+    const bool is_t2v = (eff_mode == "text_to_video");
+    const bool uses_mask_gen =
+        (eff_mode == "masked_region" || eff_mode == "background_replace" || eff_mode == "first_frame_i2v");
     const bool full_synth = (gen_mode == 0);
     // Grey out AI Denoise Strength whenever it is not active (T2V or Full Synthesis in mask/I2V!)
-    pAiStrength_->setEnabled(!is_t2v && !(is_masked_or_i2v && full_synth));
-    pMaskGenMode_->setEnabled(!is_t2v && mode != 3);
+    pMaskGenMode_->setEnabled(uses_mask_gen);
+    pAiStrength_->setEnabled(!is_t2v && !(uses_mask_gen && full_synth));
 
     const bool custom_r = getBool(pCustomRange_);
     pFirstFrame_->setEnabled(custom_r);
@@ -2095,7 +2159,7 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
     }
 
     addChoice(kPFxMode, "FX Mode", kFxModeNames, 6, 0, g1);
-    addChoice(kPMaskGenMode, "Mask Generation Mode", kMaskGenModeNames, 2, 0, g1);
+    addChoice(kPMaskGenMode, "Mask Generation Mode", kMaskGenModeNames, 2, 1, g1);
     {
       OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPAiStrength);
       p->setLabel("AI Denoise Strength");
@@ -2150,7 +2214,7 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
       p->setLabel("Guide Mask Expand (px)");
       p->setRange(-32, 64);
       p->setDisplayRange(-32, 64);
-      p->setDefault(12);
+      p->setDefault(16);
       p->setAnimates(false);
       p->setParent(*g2);
       page->addChild(*p);

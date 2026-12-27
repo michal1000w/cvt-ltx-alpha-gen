@@ -1666,4 +1666,93 @@ mx::array fusedEulerAncestralMaskedStepMetal(
       makeSafeGrid2d(total, kTg), {kTg, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
+namespace {
+
+const KernelFn& getApgGuidedVelocityKernel() {
+  static const KernelFn kern = mx::fast::metal_kernel(
+      "ltxfx_apg_guided_velocity_bf16",
+      {"v_cond", "v_uncond", "scalars", "params"},
+      {"v_out"},
+      R"METAL(
+    uint tid = thread_position_in_threadgroup.x;  // 0..127
+    ulong tok = (ulong)threadgroup_position_in_grid.y * (ulong)threadgroups_per_grid.x +
+                (ulong)threadgroup_position_in_grid.x;
+    ulong N = (ulong)params[0];
+    if (tok >= N) return;
+
+    float g_minus_1 = scalars[0];
+    float par_w     = scalars[1];
+    float norm_cap  = scalars[2];
+
+    ulong off = tok * 128ul + (ulong)tid;
+    float vc = (float)v_cond[off];
+    float vu = (float)v_uncond[off];
+    vc = isfinite(vc) ? vc : 0.0f;
+    vu = isfinite(vu) ? vu : 0.0f;
+    float diff = vc - vu;
+
+    // 4-warp SIMD reduction across 128 channels -> vc_norm_sq and dot(diff, vc)
+    threadgroup float tg_vc2[4];
+    threadgroup float tg_dot[4];
+    threadgroup float tg_dn2[4];
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    float s_vc2 = simd_sum(vc * vc);
+    float s_dot = simd_sum(diff * vc);
+    if (lane == 0u) {
+        tg_vc2[warp] = s_vc2;
+        tg_dot[warp] = s_dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vc_norm_sq = tg_vc2[0] + tg_vc2[1] + tg_vc2[2] + tg_vc2[3] + 1e-6f;
+    float dot_val    = tg_dot[0] + tg_dot[1] + tg_dot[2] + tg_dot[3];
+    float proj_coeff = dot_val / vc_norm_sq;
+    float diff_par   = proj_coeff * vc;
+    float diff_orth  = diff - diff_par;
+    float diff_apg   = par_w * diff_par + diff_orth;
+
+    float s_dn2 = simd_sum(diff_apg * diff_apg);
+    if (lane == 0u) tg_dn2[warp] = s_dn2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float d_norm = sqrt(tg_dn2[0] + tg_dn2[1] + tg_dn2[2] + tg_dn2[3] + 1e-6f);
+    float v_norm = sqrt(vc_norm_sq);
+    float scale  = min(1.0f, (norm_cap * v_norm) / d_norm);
+    float guided = vc + g_minus_1 * (diff_apg * scale);
+    v_out[off] = bfloat(isfinite(guided) ? guided : vc);
+)METAL",
+      "", true, false,
+      mx::fast::CompileOptions(static_cast<int>(mx::fast::MathMode::Safe)));
+  return kern;
+}
+
+}  // namespace
+
+mx::array fusedApgGuidedVelocityMetal(
+    const mx::array& v_cond_bf16,
+    const mx::array& v_uncond_bf16,
+    float guidance_scale,
+    float par_weight,
+    float norm_cap) {
+  if (v_cond_bf16.ndim() != 2 || v_cond_bf16.shape(0) <= 0 || v_cond_bf16.shape(1) != 128 ||
+      v_uncond_bf16.shape() != v_cond_bf16.shape()) {
+    throw std::invalid_argument("fusedApgGuidedVelocityMetal expects non-empty (N, 128) bf16 tensors");
+  }
+  const int N = v_cond_bf16.shape(0);
+  const float safe_g = std::isfinite(guidance_scale) ? guidance_scale : 1.0f;
+  const float safe_pw = std::isfinite(par_weight) ? par_weight : 0.25f;
+  const float safe_cap = (std::isfinite(norm_cap) && norm_cap >= 0.0f) ? norm_cap : 0.0f;
+  float scalars[3] = {safe_g - 1.0f, safe_pw, safe_cap};
+  uint32_t pdata[1] = {static_cast<uint32_t>(N)};
+  constexpr int kTg = 128;
+  return getApgGuidedVelocityKernel()(
+      {mx::astype(v_cond_bf16, mx::bfloat16), mx::astype(v_uncond_bf16, mx::bfloat16),
+       mx::array(scalars, {3}, mx::float32), mx::array(pdata, {1}, mx::uint32)},
+      {{N, 128}}, {mx::bfloat16},
+      makeSafeGrid2d(static_cast<uint64_t>(N) * 128ULL, kTg), {kTg, 1, 1},
+      {}, std::nullopt, false, {})[0];
+}
+
 }  // namespace ltxfx

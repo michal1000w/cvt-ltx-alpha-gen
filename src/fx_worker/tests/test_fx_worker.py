@@ -16,7 +16,13 @@ WORKER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKER_DIR))
 
 from fx_enhance_cli import deterministic_expand
-from fx_prompt import analyze_scene_telemetry, sanitize_prompt_text
+from fx_prompt import (
+    FX_UNCOND_FILENAME,
+    _sweep_prompt_cache_locked,
+    analyze_scene_telemetry,
+    ensure_fx_uncond_embedding,
+    sanitize_prompt_text,
+)
 from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_cache, write_cached_fx_frame
 from ltxfx_worker.oslayer import is_valid_hex_id
 from ltxfx_worker.transport import (
@@ -53,6 +59,12 @@ class TestFxWorker(unittest.TestCase):
         bg = deterministic_expand("replace background with snowy alpine peaks", "background_replace", t)
         self.assertIn("snowy alpine peaks", bg)
         self.assertNotIn("replace background", bg.lower())
+
+        # Anti-hallucination & VFX-first check for localized fire/smoke prompt
+        tower = deterministic_expand("tower with lots of flames, fire and very dense smoke coming from it", "masked_region", t)
+        self.assertIn("flames, fire and very dense smoke", tower)
+        self.assertNotIn("steel", tower.lower())
+        self.assertNotIn("overcast", tower.lower())
 
     def test_scene_telemetry_and_ltxf_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -104,6 +116,73 @@ class TestFxWorker(unittest.TestCase):
             # Force sweep with tiny limit: prompt-cache must NEVER be touched!
             sweep_frame_cache(root, 0.000001)
             self.assertTrue(emb.exists())
+
+    def test_prompt_cache_uncond_protection_and_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pc = Path(td) / "prompt-cache"
+            pc.mkdir()
+            uncond = pc / FX_UNCOND_FILENAME
+            uncond.write_bytes(b"U" * 4096)
+            stale = pc / "emb_0123456789abcdef0123456789abcdef.safetensors"
+            stale.write_bytes(b"S" * 4096)
+            # Backdate both past grace window so LRU sweep runs
+            old_ts = 1_000_000_000
+            os.utime(uncond, (old_ts, old_ts))
+            os.utime(stale, (old_ts, old_ts))
+
+            _sweep_prompt_cache_locked(pc, max_bytes=1024)
+            # Universal APG uncond baseline MUST be protected, while stale prompt embedding is evicted
+            self.assertTrue(uncond.exists())
+            self.assertFalse(stale.exists())
+
+            # Fast-path reuse of valid regular uncond file (zero subprocess needed!)
+            got = ensure_fx_uncond_embedding(
+                model_dir=Path(td) / "no_model",
+                prompt_cache_dir=pc,
+                worker_dir=WORKER_DIR,
+                sock_path=Path(td) / "none.sock",
+                is_cancelled=lambda: False,
+            )
+            self.assertEqual(got, uncond)
+
+            # Symlinked uncond path MUST be rejected!
+            pc2 = Path(td) / "pc_symlink"
+            pc2.mkdir()
+            ext = Path(td) / "outside.safetensors"
+            ext.write_bytes(b"E" * 4096)
+            os.symlink(ext, pc2 / FX_UNCOND_FILENAME)
+            fake_model = Path(td) / "model"
+            fake_py = fake_model / "runtime" / "ltx2-mlx" / ".venv" / "bin" / "python"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ensure_fx_uncond_embedding(
+                    model_dir=fake_model,
+                    prompt_cache_dir=pc2,
+                    worker_dir=WORKER_DIR,
+                    sock_path=Path(td) / "none.sock",
+                    is_cancelled=lambda: False,
+                )
+
+    def test_enhance_cli_empty_enhancer_dir_fallback(self) -> None:
+        import subprocess
+        payload = json.dumps({
+            "raw_prompt": "glowing blue portal",
+            "fx_mode": "text_to_video",
+            "telemetry": {},
+            "enhancer_dir": "",
+        })
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(WORKER_DIR / "fx_enhance_cli.py")],
+            input=payload,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["used_llm"])
+        self.assertIn("glowing blue portal", res["enhanced_prompt"])
 
 
 if __name__ == "__main__":

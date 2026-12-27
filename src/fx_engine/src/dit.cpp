@@ -436,7 +436,9 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
     float fps,
     uint64_t seed,
     const std::function<void(int, int)>& on_step,
-    const CancelFn& is_cancelled) const {
+    const CancelFn& is_cancelled,
+    const mx::array* uncond_text,
+    float guidance_scale) const {
   if (clean_latent.ndim() != 5 || clean_latent.shape(0) != 1 || clean_latent.shape(1) != 128) {
     throw std::invalid_argument("FxVideoDit::denoise expects (1, 128, Lf, Lh, Lw) clean_latent");
   }
@@ -468,6 +470,14 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
 
   const mx::array text_2d = (video_text.ndim() == 3) ? mx::squeeze(video_text, 0) : video_text;
   const mx::array text_bf16 = mx::astype(text_2d, mx::bfloat16);
+  const bool has_uncond = (uncond_text != nullptr && uncond_text->ndim() >= 2);
+  mx::array uncond_bf16 = has_uncond
+                              ? mx::astype((uncond_text->ndim() == 3) ? mx::squeeze(*uncond_text, 0) : *uncond_text,
+                                           mx::bfloat16)
+                              : mx::array(0.0f);
+  const float g_scale = (has_uncond && std::isfinite(guidance_scale) && guidance_scale > 1.01f)
+                            ? std::clamp(guidance_scale, 1.0f, 8.0f)
+                            : 1.0f;
 
   // Clean tokens: (N, 128) bf16, strictly binary mask: (N,) fp32 in {0.0f, 1.0f}
   mx::array clean_tokens = mx::reshape(
@@ -507,6 +517,7 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
 
   if (!use_multidiff) {
     auto [cos_r, sin_r] = computeVideoRopeCosSin(lf, lh, lw, cond_fps);
+
     for (int i = 0; i < num_steps; ++i) {
       if (is_cancelled && is_cancelled()) {
         throw std::runtime_error("cancelled");
@@ -517,6 +528,14 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
 
       mx::array vel = forwardVelocity(
           x_tokens, mask_flat, sigma, lh * lw, text_bf16, cos_r, sin_r, nullptr);
+      // Smart APG step gating: apply fused Metal APG on high/mid semantic steps (sigma >= 0.55f)
+      // and always on step 0 when guidance > 1.01f (so low edit_strength still honors APG!).
+      if (g_scale > 1.01f && (sigma >= 0.55f || i == 0)) {
+        mx::array vel_u = forwardVelocity(
+            x_tokens, mask_flat, sigma, lh * lw, uncond_bf16, cos_r, sin_r, nullptr);
+        vel = fusedApgGuidedVelocityMetal(vel, vel_u, g_scale, 0.25f, 2.2f);
+        mx::eval(vel);
+      }
 
       mx::array step_noise = dummy_noise;
       if (sc.c_noise > 0.0f) {
@@ -609,7 +628,10 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
     const float sigma_next = sigmas[i + 1];
     const StepScalars sc = computeStepScalarsFp64(sigma, sigma_next, eta_clamped);
 
+    const bool do_apg = (g_scale > 1.01f && (sigma >= 0.55f || i == 0));
     TextKvCache text_kv = precomputeTextKvForStep(text_bf16, sigma);
+    TextKvCache uncond_kv;
+    if (do_apg) uncond_kv = precomputeTextKvForStep(uncond_bf16, sigma);
     mx::array vel_acc = mx::zeros({1, lf, lh, lw, 128}, mx::float32);
     mx::array wgt_acc = mx::zeros({1, 1, lh, lw, 1}, mx::float32);
 
@@ -627,6 +649,11 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
           {n_tile, 128});
       mx::array v_tile = forwardVelocity(
           t_sub, pt.tile_bin_mask, sigma, th * tw, text_bf16, pt.cos_r, pt.sin_r, &text_kv);
+      if (do_apg) {
+        mx::array v_u_tile = forwardVelocity(
+            t_sub, pt.tile_bin_mask, sigma, th * tw, uncond_bf16, pt.cos_r, pt.sin_r, &uncond_kv);
+        v_tile = fusedApgGuidedVelocityMetal(v_tile, v_u_tile, g_scale, 0.25f, 2.2f);
+      }
       mx::array v_grid = mx::reshape(mx::astype(v_tile, mx::float32), {1, lf, th, tw, 128});
 
       mx::array cur_v = mx::slice(vel_acc, {0, 0, tb.y0, tb.x0, 0}, {1, lf, tb.y1, tb.x1, 128});

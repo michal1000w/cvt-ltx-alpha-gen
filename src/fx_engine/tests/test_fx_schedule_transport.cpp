@@ -24,20 +24,28 @@ namespace fs = std::filesystem;
 int main() {
   using namespace ltxfx;
 
-  // 1. Edit Strength -> sigma mapping & monotonicity
-  float prev = 0.0f;
-  for (int i = 5; i <= 100; ++i) {
-    float s = mapEditStrengthToSigma(static_cast<float>(i) / 100.0f);
-    CHECK(s >= 0.25f && s <= 1.0f);
-    CHECK(s >= prev);
-    prev = s;
+  // 1. Edit Strength -> structure-locked sigma mapping & monotonicity (MaskedRegion & GlobalV2V)
+  for (FxMode m : {FxMode::MaskedRegion, FxMode::GlobalV2V}) {
+    float prev = 0.0f;
+    for (int i = 5; i <= 100; ++i) {
+      float s = mapEditStrengthToSigma(static_cast<float>(i) / 100.0f, m);
+      CHECK(s >= 0.25f && s <= 1.0f);
+      CHECK(s >= prev);
+      prev = s;
+    }
   }
-  CHECK(std::abs(mapEditStrengthToSigma(0.05f) - 0.250f) < 1e-5f);
-  CHECK(std::abs(mapEditStrengthToSigma(0.10f) - 0.421875f) < 1e-5f);
-  CHECK(std::abs(mapEditStrengthToSigma(0.35f) - 0.725f) < 1e-5f);
-  CHECK(std::abs(mapEditStrengthToSigma(0.65f) - 0.909375f) < 1e-5f);
-  CHECK(std::abs(mapEditStrengthToSigma(0.85f) - 0.975f) < 1e-5f);
-  CHECK(std::abs(mapEditStrengthToSigma(1.00f) - 1.000f) < 1e-5f);
+  CHECK(std::abs(mapEditStrengthToSigma(0.05f, FxMode::MaskedRegion) - 0.28f) < 1e-5f);
+  CHECK(std::abs(mapEditStrengthToSigma(0.70f, FxMode::MaskedRegion) - 0.775f) < 1e-5f);
+  CHECK(std::abs(mapEditStrengthToSigma(1.00f, FxMode::MaskedRegion) - 0.950f) < 1e-5f);
+  CHECK(std::abs(mapEditStrengthToSigma(0.70f, FxMode::GlobalV2V) - 0.725f) < 1e-5f);
+  CHECK(std::abs(mapEditStrengthToSigma(1.00f, FxMode::GlobalV2V) - 0.910f) < 1e-5f);
+
+  // Auto APG guidance scale resolution
+  CHECK(std::abs(resolveGuidanceScale(0.0f, FxMode::MaskedRegion, false, 0.775f) - 3.4f) < 1e-5f);
+  CHECK(std::abs(resolveGuidanceScale(0.0f, FxMode::GlobalV2V, false, 0.725f) - 3.0f) < 1e-5f);
+  CHECK(std::abs(resolveGuidanceScale(0.0f, FxMode::MaskedRegion, true, 1.0f) - 2.2f) < 1e-5f);
+  CHECK(std::abs(resolveGuidanceScale(0.0f, FxMode::TextToVideo, true, 1.0f) - 1.0f) < 1e-5f);
+  CHECK(std::abs(resolveGuidanceScale(4.5f, FxMode::GlobalV2V, false, 0.725f) - 4.5f) < 1e-5f);
 
   // 2. Sigma schedules: strictly decreasing, high-sigma band preserved at 1.0 in ALL quality modes!
   for (QualityMode q : {QualityMode::Balanced, QualityMode::Fast, QualityMode::Preview}) {
@@ -51,11 +59,14 @@ int main() {
     }
     CHECK(has_0975);
   }
-  // Micro-step pruning check: sigma_start = 0.91 must NOT create a tiny step to 0.909375
+  // Dense SDEdit schedule check: default MaskedRegion sigma=0.775 runs 5 crisp steps (6 entries)
   {
-    auto sp = computeFxSigmas(0.91f, QualityMode::Balanced);
-    CHECK(sp.size() == 4);  // {0.91, 0.725, 0.421875, 0.0}
+    auto sp = computeFxSigmas(0.775f, QualityMode::Balanced);
+    CHECK(sp.size() == 6);  // {0.775, 0.725, 0.58, 0.421875, 0.22, 0.0}
     CHECK(std::abs(sp[1] - 0.725f) < 1e-5f);
+    CHECK(std::abs(sp[2] - 0.58f) < 1e-5f);
+    CHECK(sp.back() == 0.0f);
+    for (size_t i = 0; i + 1 < sp.size(); ++i) CHECK(sp[i] > sp[i + 1]);
   }
 
   // 3. Smooth Auto ancestral eta ramp

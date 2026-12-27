@@ -160,6 +160,42 @@ int main() {
     CHECK(max_abs.item<float>() < 1e-6f);
   }
 
+  // 6. fusedApgGuidedVelocityMetal: exact parallel-damped + orthogonal-preserved decomposition & zero-norm NaN safety
+  {
+    const int N = 4;
+    std::vector<float> vc_h(N * 128, 0.0f);
+    std::vector<float> vu_h(N * 128, 0.0f);
+    // Token 0: pure parallel diff (v_cond=[2,0,...], v_uncond=[1,0,...]) -> diff=[1,0,...] parallel -> damped by 0.25!
+    vc_h[0 * 128 + 0] = 2.0f;
+    vu_h[0 * 128 + 0] = 1.0f;
+    // Token 1: pure orthogonal diff (v_cond=[2,0,...], v_uncond=[2,-1,0,...]) -> diff=[0,1,0,...] orthogonal -> full 1.0!
+    vc_h[1 * 128 + 0] = 2.0f;
+    vu_h[1 * 128 + 0] = 2.0f;
+    vu_h[1 * 128 + 1] = -1.0f;
+    // Token 2: exact zeros (zero-norm divide-by-zero NaN guard!)
+    // Token 3: huge orthogonal diff to verify norm_cap = 2.2 * ||v_cond|| prevents blowup!
+    vc_h[3 * 128 + 0] = 1.0f;
+    vu_h[3 * 128 + 0] = 1.0f;
+    vu_h[3 * 128 + 1] = -10.0f;
+
+    mx::array vc = mx::astype(mx::array(vc_h.data(), {N, 128}, mx::float32), mx::bfloat16);
+    mx::array vu = mx::astype(mx::array(vu_h.data(), {N, 128}, mx::float32), mx::bfloat16);
+    mx::array vg = mx::astype(fusedApgGuidedVelocityMetal(vc, vu, /*guidance=*/3.0f, /*par_weight=*/0.25f, /*norm_cap=*/2.2f), mx::float32);
+    mx::array fin = mx::all(mx::isfinite(vg));
+    mx::eval({vg, fin});
+    CHECK(fin.item<bool>());
+    const float* p = vg.data<float>();
+    // Token 0: 2.0 + (3.0 - 1.0) * (0.25 * 1.0) = 2.5
+    CHECK(std::abs(p[0 * 128 + 0] - 2.5f) < 0.03f);
+    // Token 1: [2.0, 0.0 + 2.0 * 1.0] = [2.0, 2.0]
+    CHECK(std::abs(p[1 * 128 + 0] - 2.0f) < 0.03f);
+    CHECK(std::abs(p[1 * 128 + 1] - 2.0f) < 0.03f);
+    // Token 2: strictly 0.0
+    CHECK(p[2 * 128 + 0] == 0.0f);
+    // Token 3: diff_apg capped at norm 2.2 * ||v_cond|| = 2.2 -> out[1] = 0 + 2.0 * 2.2 = 4.4
+    CHECK(std::abs(p[3 * 128 + 1] - 4.4f) < 0.08f);
+  }
+
   std::cout << "fx_test_metal_kernels: ALL PASS\n";
   return 0;
 }
