@@ -18,26 +18,53 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-NAME=LTXAlphaGen.ofx.bundle
+BUNDLES=(LTXAlphaGen.ofx.bundle LTXSDR2HDR.ofx.bundle)
 DEST=/Library/OFX/Plugins
 
-if pgrep -x Resolve >/dev/null; then
-  echo "Resolve is running: quit it first, then run this again. Nothing was changed." >&2
+UNINSTALL=0
+if [ $# -gt 1 ]; then
+  echo "Usage: $0 [--uninstall]" >&2
+  exit 2
+elif [ $# -eq 1 ]; then
+  if [ "$1" = "--uninstall" ]; then
+    UNINSTALL=1
+  else
+    echo "Unknown option: $1 (usage: $0 [--uninstall])" >&2
+    exit 2
+  fi
+fi
+
+if pgrep -x Resolve >/dev/null || pgrep -x Fusion >/dev/null; then
+  echo "DaVinci Resolve or Fusion is running: quit it first, then run this again. Nothing was changed." >&2
   exit 1
 fi
 if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
 
-if [ "${1:-}" = "--uninstall" ]; then
-  rm -rf "${DEST:?}/$NAME"
-  echo "Removed $DEST/$NAME."
+if [ "$UNINSTALL" -eq 1 ]; then
+  for NAME in "${BUNDLES[@]}"; do
+    rm -rf "${DEST:?}/$NAME"
+    echo "Removed $DEST/$NAME."
+  done
   exit 0
 fi
 
-SRC="$HERE/build/$NAME"
-[ -f "$SRC/Contents/MacOS/LTXAlphaGen.ofx" ] || { echo "No build found: run ./build.sh first." >&2; exit 1; }
+# Pre-validate all bundles before touching /Library/OFX/Plugins (no partial installs!)
+for NAME in "${BUNDLES[@]}"; do
+  SRC="$HERE/build/$NAME"
+  EXE="${NAME%.ofx.bundle}.ofx"
+  if [ ! -f "$SRC/Contents/MacOS/$EXE" ]; then
+    echo "No build found for $NAME: run ./build.sh first." >&2
+    exit 1
+  fi
+done
+
 mkdir -p "$DEST"
-rm -rf "${DEST:?}/$NAME"
-ditto "$SRC" "$DEST/$NAME"
-xattr -dr com.apple.quarantine "$DEST/$NAME" 2>/dev/null || true
-chmod -R go-w "$DEST/$NAME"
-echo "Installed $DEST/$NAME. Start Resolve: Fusion page > Effects > OpenFX > Creative Video Tips > LTX Alpha Gen."
+for NAME in "${BUNDLES[@]}"; do
+  SRC="$HERE/build/$NAME"
+  rm -rf "${DEST:?}/$NAME"
+  ditto "$SRC" "$DEST/$NAME"
+  xattr -dr com.apple.quarantine "$DEST/$NAME" 2>/dev/null || true
+  chmod -R go-w "$DEST/$NAME"
+  echo "Installed $DEST/$NAME."
+done
+echo "Done. Start Resolve/Fusion: Effects > OpenFX > Creative Video Tips > LTX Alpha Gen & LTX-SDR-2-HDR."

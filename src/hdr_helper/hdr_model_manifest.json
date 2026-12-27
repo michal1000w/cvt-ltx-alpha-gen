@@ -1,0 +1,65 @@
+{
+  "manifest_version": 1,
+  "backend": "mlx-hdr-cpp",
+  "note": "Minimal LTX-2.5 SDR-to-HDR pack (~23.4 GB). Shares base transformer + VAE weights with LTX Alpha Gen when installed in the same model directory, and omits Gemma-4 / text connector (~20 GB saved) because precomputed scene embeddings ship with the IC-LoRA.",
+  "uv": {
+    "version": "0.12.18",
+    "darwin": {
+      "url": "https://github.com/astral-sh/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz",
+      "size": 16963768,
+      "sha256": "cf40e0c6a202190ccd9e0406dcfdd5b2d6668a9a5c779b17948963df32aafe5b"
+    }
+  },
+  "runtime": {
+    "python": "3.12.13",
+    "packages": ["numpy>=1.26,<3.0"]
+  },
+  "files": [
+    {
+      "key": "vae_encoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_encoder.safetensors",
+      "hf_path": "vae_encoder.safetensors",
+      "size": 637885335,
+      "sha256": "101970a6cdc83345fa591027d0e5106ae53a1b291220f76640b58c2177e407a5",
+      "gated": false
+    },
+    {
+      "key": "vae_diffusion_decoder.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-q8",
+      "revision": "3a80fb22703ef1ca69a89c8f65462b9456b6a361",
+      "path": "vae_diffusion_decoder.safetensors",
+      "hf_path": "vae_diffusion_decoder.safetensors",
+      "size": 834318910,
+      "sha256": "fd375f506e806d15bfc965b604204e976a1f698effd164cf4b608e76551a5362",
+      "gated": false
+    },
+    {
+      "key": "transformer-distilled.safetensors",
+      "repo": "mlx-community/ltx-2.5-mlx-ditq8",
+      "revision": "5724211c8d1600f15062c9c9667440325f252220",
+      "path": "transformer-distilled.safetensors",
+      "hf_path": "transformer-distilled.safetensors",
+      "size": 20595218444,
+      "sha256": "3ec5ee0bdf03c00bcbd28e3770994267b028054991e015d1875a8e74cc0aea80",
+      "gated": false
+    },
+    {
+      "key": "sdr_to_hdr_lora",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR",
+      "revision": "d634dfb62a077b528a6e68ec5c8fd5d6cee88142",
+      "path": "loras/ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors",
+      "gated": true
+    },
+    {
+      "key": "sdr_to_hdr_scene_emb",
+      "repo": "Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR",
+      "revision": "d634dfb62a077b528a6e68ec5c8fd5d6cee88142",
+      "path": "embeddings/ltx-2.5-22b-ic-lora-sdr-to-hdr-scene-emb.safetensors",
+      "hf_path": "ltx-2.5-22b-ic-lora-sdr-to-hdr-scene-emb.safetensors",
+      "gated": true
+    }
+  ]
+}

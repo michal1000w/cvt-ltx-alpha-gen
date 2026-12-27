@@ -49,14 +49,27 @@ fi
 build() {  # build <folder> <ON|OFF>
   cmake -S "$HERE/src" -B "$1" -DCMAKE_BUILD_TYPE=Release -DLTXAG_DEV_BUILD=$2 \
     -DLTXAG_GIT="$PORT_VERSION" -DLTXAG_VERSION="${PORT_VERSION#cvt}" -DWORKER_TEST_PYTHON="$TESTPY/bin/python" >/dev/null
-  cmake --build "$1" -j "$(sysctl -n hw.ncpu)" 2>&1 | grep -E "error|warning:" || true
-  [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/LTXAlphaGen.ofx" ] || { echo "build FAILED" >&2; exit 1; }
+  local log_file
+  log_file="$(mktemp)"
+  trap 'rm -f "$log_file"' RETURN INT TERM
+  if ! cmake --build "$1" -j "$(sysctl -n hw.ncpu)" >"$log_file" 2>&1; then
+    grep -E "error:|warning:" "$log_file" || cat "$log_file"
+    echo "build FAILED" >&2
+    exit 1
+  fi
+  grep -E "warning:" "$log_file" || true
+  [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/LTXAlphaGen.ofx" ] || { echo "LTXAlphaGen build FAILED" >&2; exit 1; }
+  [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/LTXSDR2HDR.ofx" ] || { echo "LTXSDR2HDR build FAILED" >&2; exit 1; }
+  if [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/ltxag_engine" ] && [ ! -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/ltxhdr_engine" ]; then
+    echo "ltxhdr_engine build FAILED" >&2
+    exit 1
+  fi
 }
 
 echo "== building (Prototype section: $DEV)"
 build "$BUILD" $DEV
 echo "== unit tests"
-(cd "$BUILD" && ctest --output-on-failure | tail -4)
+(cd "$BUILD" && ctest --output-on-failure)
 
 if [ $SYSTEST = 1 ]; then
   if [ $DEV = ON ]; then SYS="$BUILD"; else SYS="$DEVBUILD"; echo "== test build"; build "$SYS" ON; fi
@@ -66,4 +79,4 @@ if [ $SYSTEST = 1 ]; then
     --host "$SYS/ltxag_systest" --work "$SYS/systest_work" --job-python "$TESTPY/bin/python" \
     | grep -E "PASS|FAIL|tests,"
 fi
-echo "Built $BUILD/LTXAlphaGen.ofx.bundle ($PORT_VERSION). Next: ./install.sh"
+echo "Built $BUILD/LTXAlphaGen.ofx.bundle and $BUILD/LTXSDR2HDR.ofx.bundle ($PORT_VERSION). Next: ./install.sh"

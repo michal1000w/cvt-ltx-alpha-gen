@@ -205,3 +205,12 @@ if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/engine/CMakeLists.txt")
     add_dependencies(ltxag_systest ltxag_engine)
   endif()
 endif()
+
+# Independent LTX-SDR-2-HDR plugin + native C++20 MLX 0.33.0 SDR-to-HDR engine.
+set(HDR_BUNDLE_DIR ${CMAKE_BINARY_DIR}/LTXSDR2HDR.ofx.bundle)
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/hdr_ofx/CMakeLists.txt")
+  add_subdirectory(hdr_ofx)
+endif()
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/hdr_engine/CMakeLists.txt")
+  add_subdirectory(hdr_engine)
+endif()
