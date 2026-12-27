@@ -233,3 +233,12 @@ endif()
 if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/fx_engine/CMakeLists.txt")
   add_subdirectory(fx_engine)
 endif()
+
+# Independent LTX-Compose Multi-Layer AI Compositing & Relighting plugin + native C++20 MLX 0.33.0 Compose engine.
+set(COMPOSE_BUNDLE_DIR ${CMAKE_BINARY_DIR}/LTXCompose.ofx.bundle)
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/compose_ofx/CMakeLists.txt")
+  add_subdirectory(compose_ofx)
+endif()
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/compose_engine/CMakeLists.txt")
+  add_subdirectory(compose_engine)
+endif()
