@@ -1,0 +1,2072 @@
+// LTX-FX OpenFX 1.4 Plugin for DaVinci Resolve & Fusion Studio (macOS Apple Silicon).
+// Native LTX-2.5 22B Video-to-Video AI VFX node with:
+//   - Source (mandatory RGB/RGBA)
+//   - GuideMask & GuideMask2 (optional Hint Masks for localized generation / background replacement)
+//   - AlphaMask (optional Alpha Mask for real-time 60fps alpha multiply & compositing;
+//     named "AlphaMask" specifically to avoid colliding with Fusion's built-in blue "EffectMask")
+//   - Prompt + Automatic LTX-2.5 Prompt Enhancement (two-level SHA-256 cached, subprocess-isolated)
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <list>
+#include <locale>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "fx_cache.h"
+#include "fx_compositor.h"
+#include "fx_transport.h"
+#include "fx_user_config.h"
+#include "marker.h"
+#include "ofxsImageEffect.h"
+#include "ofxsMultiThread.h"
+#include "platform.h"
+#include "process.h"
+
+#ifndef LTXFX_VERSION
+#define LTXFX_VERSION "1.0.0"
+#endif
+#ifndef LTXFX_VERSION_MAJOR
+#define LTXFX_VERSION_MAJOR 1
+#define LTXFX_VERSION_MINOR 0
+#endif
+#ifndef LTXAG_DEV_BUILD
+#define LTXAG_DEV_BUILD 1
+#endif
+
+namespace {
+
+using namespace ltxfx_ofx;
+
+inline int getChoice(OFX::ChoiceParam* p) { int v = 0; if (p) p->getValue(v); return v; }
+inline int getInt(OFX::IntParam* p) { int v = 0; if (p) p->getValue(v); return v; }
+inline double getDbl(OFX::DoubleParam* p) { double v = 0.0; if (p) p->getValue(v); return v; }
+inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v); return v; }
+
+constexpr const char* kPluginId = "com.creativevideotips.ltx.fx";
+constexpr const char* kPluginLabel = "LTX-FX";
+constexpr const char* kPluginGroup = "Creative Video Tips";
+constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v1";
+constexpr const char* kDummyVersion = "ltx-fx-dummy-1.0";
+
+// Clip names (AlphaMask avoids Fusion Studio's built-in reserved "EffectMask" pin!)
+constexpr const char* kClipGuideMask = "GuideMask";
+constexpr const char* kClipGuideMask2 = "GuideMask2";
+constexpr const char* kClipAlphaMask = "AlphaMask";
+
+// Choice labels & keys
+const char* const kFxModeNames[] = {
+    "Auto (Smart FX)",
+    "Masked Region FX (Inside Guide Mask)",
+    "Background Replacement (Outside Guide Mask)",
+    "Global Video-to-Video FX (Whole Frame)",
+    "First-Frame Guided (Animate From Frame 0)",
+    "Generate From Scratch (Text-to-Video)",
+};
+
+const char* const kMaskGenModeNames[] = {
+    "Generate New / Replace (Full Synthesis)",
+    "Modify Existing (Use AI Strength)",
+};
+
+const char* const kQualityNames[] = {
+    "Balanced (High Quality)",
+    "Fast (1.5x Faster)",
+    "Preview (Ultra-Fast)",
+};
+const char* const kQualityKeys[] = {"balanced", "fast", "preview"};
+
+const char* const kScaleNames[] = {
+    "Native 1:1 (Full Resolution)",
+    "Fast Adaptive 1080p",
+    "Preview 720p",
+};
+const char* const kScaleKeys[] = {"native", "adaptive_1080", "preview_720"};
+
+const char* const kGuideSourceNames[] = {
+    "Auto (GuideMask Clips -> Source Alpha -> Full)",
+    "GuideMask Clip(s)",
+    "Source Alpha",
+    "Full Frame",
+};
+
+const char* const kMaskChannelNames[] = {
+    "Auto (Alpha if Varying, else Luma)",
+    "Alpha",
+    "Luminance",
+};
+
+const char* const kAlphaSourceNames[] = {
+    "Auto (AlphaMask -> GuideMask -> Full)",
+    "AlphaMask Clip Only",
+    "GuideMask(s) Clip",
+    "Source Alpha",
+    "Full Frame (No Mask)",
+};
+
+const char* const kOutputModeNames[] = {
+    "Composite Over Source",
+    "Multiply FX by Alpha Mask (Premultiplied RGBA)",
+    "FX Straight RGB + Effect Alpha",
+    "Full Generated FX (Unmasked)",
+};
+
+const char* const kViewModeNames[] = {
+    "Final Output",
+    "Split Wipe (Source | Output)",
+    "Guide Mask Overlay",
+    "Effect Alpha Matte",
+    "Difference Heatmap (5x)",
+};
+
+const char* const kChunkNames[] = {"Auto (< 96 GB Safe)", "Half (73)", "Quarter (33)", "Micro (17)"};
+const int kChunkValues[] = {0, 73, 33, 17};
+
+const char* const kSamplerNames[] = {
+    "Auto (Mode-Optimal)",
+    "Ancestral Creative (eta=1.0)",
+    "Balanced (eta=0.5)",
+    "Deterministic Stable (eta=0.0)",
+};
+const char* const kSamplerKeys[] = {"auto", "ancestral", "balanced_sde", "deterministic"};
+
+const char* const kVaePrecNames[] = {
+    "Auto Mixed (BF16/FP16 + FP32 Head)",
+    "Exact FP32 (Reference Precision)",
+};
+const char* const kVaePrecKeys[] = {"auto", "fp32"};
+
+// Parameter IDs
+constexpr const char* kPPrompt = "fxPrompt";
+constexpr const char* kPAutoEnhance = "autoEnhancePrompt";
+constexpr const char* kPEnhancedPrompt = "enhancedPrompt";
+constexpr const char* kPFxMode = "fxMode";
+constexpr const char* kPMaskGenMode = "maskGenMode";
+constexpr const char* kPAiStrength = "aiDenoiseStrength";
+constexpr const char* kPQuality = "qualityMode";
+constexpr const char* kPWorkScale = "workingScale";
+constexpr const char* kPProcess = "processFx";
+constexpr const char* kPCancel = "cancelFx";
+constexpr const char* kPRefresh = "refreshViewer";
+constexpr const char* kPStatus = "status";
+constexpr const char* kPShowBadge = "showStatusBadge";
+
+constexpr const char* kPGuideSource = "guideMaskSource";
+constexpr const char* kPGuideChannel = "guideMaskChannel";
+constexpr const char* kPGuideExpand = "guideMaskExpandPx";
+constexpr const char* kPInvertGuide = "invertGuideMask";
+
+constexpr const char* kPAlphaSource = "alphaMaskSource";
+constexpr const char* kPAlphaChannel = "alphaMaskChannel";
+constexpr const char* kPOutputMode = "outputMode";
+constexpr const char* kPCompositeMix = "compositeMix";
+constexpr const char* kPAlphaExpand = "alphaMaskExpandPx";
+constexpr const char* kPAlphaFeather = "alphaMaskFeatherPx";
+constexpr const char* kPInvertAlpha = "invertAlphaMask";
+constexpr const char* kPEdgeColorMatch = "edgeColorMatch";
+constexpr const char* kPViewMode = "viewMode";
+constexpr const char* kPWipePos = "wipePosition";
+
+constexpr const char* kPCustomRange = "customFrameRange";
+constexpr const char* kPFirstFrame = "firstFrame";
+constexpr const char* kPLastFrame = "lastFrame";
+constexpr const char* kPChunkSize = "chunkSizeMode";
+constexpr const char* kPSampler = "samplerMode";
+constexpr const char* kPVaePrec = "vaePrecision";
+constexpr const char* kPSeed = "seed";
+constexpr const char* kPUnload = "unloadAfterRun";
+constexpr const char* kPModelDir = "modelDir";
+constexpr const char* kPCacheDir = "cacheDir";
+constexpr const char* kPCacheCap = "cacheCapGB";
+constexpr const char* kPPurgeNode = "purgeNodeCache";
+constexpr const char* kPPurgeAll = "purgeAllCache";
+
+#if LTXAG_DEV_BUILD
+constexpr const char* kPUseDummy = "useDummy";
+constexpr const char* kPPython = "pythonPath";
+#endif
+
+// Hidden persistent params
+constexpr const char* kPNodeId = "nodeId";
+constexpr const char* kPActiveJobId = "activeJobId";
+constexpr const char* kPRefreshTick = "refreshTick";
+
+inline OfxRectI rectDToI(const OfxRectD& r) {
+  return {
+      static_cast<int>(std::floor(r.x1)),
+      static_cast<int>(std::floor(r.y1)),
+      static_cast<int>(std::ceil(r.x2)),
+      static_cast<int>(std::ceil(r.y2)),
+  };
+}
+
+std::string bundleRootDir() {
+  Dl_info info{};
+  if (::dladdr(reinterpret_cast<const void*>(&bundleRootDir), &info) == 0 || !info.dli_fname) return "";
+  std::string p(info.dli_fname);
+  // .../LTXFX.ofx.bundle/Contents/MacOS/LTXFX.ofx -> .../LTXFX.ofx.bundle/Contents
+  size_t s1 = p.rfind('/');
+  if (s1 == std::string::npos) return "";
+  size_t s2 = p.rfind('/', s1 - 1);
+  if (s2 == std::string::npos) return "";
+  return p.substr(0, s2);
+}
+
+std::string resolvePythonExe(const std::string& model_dir, const std::string& override_py) {
+  auto execOk = [](const std::string& p) -> bool {
+    return !p.empty() && ::access(p.c_str(), X_OK) == 0;
+  };
+  if (execOk(override_py)) return override_py;
+  if (!model_dir.empty()) {
+    std::string venv = model_dir + "/runtime/ltx2-mlx/.venv/bin/python";
+    if (execOk(venv)) return venv;
+  }
+  const char* home = std::getenv("HOME");
+  if (home && *home) {
+    std::string testpy = std::string(home) + "/.cvt/ltx-alphagen-testpy/bin/python";
+    if (execOk(testpy)) return testpy;
+  }
+  if (execOk("/opt/homebrew/bin/python3")) return "/opt/homebrew/bin/python3";
+  return "/usr/bin/python3";
+}
+
+std::string resolveSocketPath(const std::string& cache_root) {
+  std::string p = cache_root + "/run/fx-engine.sock";
+  if (p.size() <= 90) return p;
+  return "/tmp/ltxfx_" + std::to_string(::getuid()) + "/fx.sock";
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe LRU GlobalMaskCaptureCache (keyed by (nodeId, slot 0=Guide1 / 1=Guide2, frame))
+// ---------------------------------------------------------------------------
+struct CapturedMaskFrame {
+  int width = 0;
+  int height = 0;
+  std::vector<float> data;  // [height * width] float32 rows bottom-up matching OFX
+};
+
+class GlobalMaskCaptureCache {
+ public:
+  static GlobalMaskCaptureCache& instance() {
+    static GlobalMaskCaptureCache g;
+    return g;
+  }
+
+  void put(const std::string& node_id, int slot, int frame, int w, int h, std::vector<float>&& data) {
+    if (node_id.empty() || w <= 0 || h <= 0 || static_cast<int>(data.size()) != w * h) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string key = makeKey(node_id, slot, frame);
+    auto it = map_.find(key);
+    if (it != map_.end()) {
+      bytes_ -= it->second.first.data.size() * sizeof(float);
+      lru_.erase(it->second.second);
+      map_.erase(it);
+    }
+    const size_t entry_bytes = data.size() * sizeof(float);
+    while (bytes_ + entry_bytes > kMaxBytes && !lru_.empty()) {
+      const std::string old = lru_.back();
+      lru_.pop_back();
+      auto oit = map_.find(old);
+      if (oit != map_.end()) {
+        bytes_ -= oit->second.first.data.size() * sizeof(float);
+        map_.erase(oit);
+      }
+    }
+    if (entry_bytes > kMaxBytes) return;
+    lru_.push_front(key);
+    CapturedMaskFrame fr{w, h, std::move(data)};
+    bytes_ += entry_bytes;
+    map_.emplace(key, std::make_pair(std::move(fr), lru_.begin()));
+  }
+
+  bool get(const std::string& node_id, int slot, int frame, CapturedMaskFrame& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(makeKey(node_id, slot, frame));
+    if (it == map_.end()) return false;
+    lru_.splice(lru_.begin(), lru_, it->second.second);
+    out = it->second.first;
+    return true;
+  }
+
+ private:
+  static constexpr size_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
+  static std::string makeKey(const std::string& n, int s, int f) {
+    return n + ":" + std::to_string(s) + ":" + std::to_string(f);
+  }
+  std::mutex mu_;
+  std::list<std::string> lru_;
+  std::map<std::string, std::pair<CapturedMaskFrame, std::list<std::string>::iterator>> map_;
+  size_t bytes_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Multi-depth, multi-component, PAR/RoD-aware Mask Pixel Reader
+// ---------------------------------------------------------------------------
+// channelMode: 0 = Auto (prefer Alpha if alphaVaries else Luma), 1 = Alpha, 2 = Luminance
+inline float readRawMaskPixel(const OFX::Image* img, int x, int y, int channel_mode, bool alpha_varies) {
+  if (!img) return 0.0f;
+  const OfxRectI b = img->getBounds();
+  if (x < b.x1 || x >= b.x2 || y < b.y1 || y >= b.y2) return 0.0f;
+  const void* ptr = img->getPixelAddress(x, y);
+  if (!ptr) return 0.0f;
+
+  const OFX::PixelComponentEnum comp = img->getPixelComponents();
+  const OFX::BitDepthEnum depth = img->getPixelDepth();
+  const int ncomp = (comp == OFX::ePixelComponentAlpha) ? 1 : ((comp == OFX::ePixelComponentRGB) ? 3 : 4);
+
+  auto readC = [&](int c) -> float {
+    if (depth == OFX::eBitDepthFloat) {
+      float v = reinterpret_cast<const float*>(ptr)[c];
+      return clamp01Fx(v);
+    } else if (depth == OFX::eBitDepthUShort) {
+      return static_cast<float>(reinterpret_cast<const uint16_t*>(ptr)[c]) / 65535.0f;
+    } else if (depth == OFX::eBitDepthUByte) {
+      return static_cast<float>(reinterpret_cast<const uint8_t*>(ptr)[c]) / 255.0f;
+    }
+    return 0.0f;
+  };
+
+  if (ncomp == 1) return readC(0);
+  if (ncomp == 3) return clamp01Fx(0.2126f * readC(0) + 0.7152f * readC(1) + 0.0722f * readC(2));
+  // 4-channel RGBA:
+  if (channel_mode == 1) return readC(3);
+  if (channel_mode == 2) return clamp01Fx(0.2126f * readC(0) + 0.7152f * readC(1) + 0.0722f * readC(2));
+  // Auto: use Alpha if alpha varies; else Luminance (handles opaque-alpha B&W RGBA mattes!)
+  return alpha_varies ? readC(3) : clamp01Fx(0.2126f * readC(0) + 0.7152f * readC(1) + 0.0722f * readC(2));
+}
+
+// Fast tile-consistent alpha-variation check over sampled grid inside bounds
+bool detectImageAlphaVaries(const OFX::Image* img) {
+  if (!img) return false;
+  if (img->getPixelComponents() == OFX::ePixelComponentAlpha) return true;
+  if (img->getPixelComponents() != OFX::ePixelComponentRGBA) return false;
+  const OfxRectI b = img->getBounds();
+  const int w = b.x2 - b.x1;
+  const int h = b.y2 - b.y1;
+  if (w <= 0 || h <= 0) return false;
+  const int sx = std::max(1, w / 32);
+  const int sy = std::max(1, h / 32);
+  float mn = 1.0f, mx = 0.0f, max_rgb = 0.0f;
+  for (int y = b.y1; y < b.y2; y += sy) {
+    for (int x = b.x1; x < b.x2; x += sx) {
+      float a = readRawMaskPixel(img, x, y, 1, true);
+      float lum = readRawMaskPixel(img, x, y, 2, false);
+      if (a < mn) mn = a;
+      if (a > mx) mx = a;
+      if (lum > max_rgb) max_rgb = lum;
+      if (mx - mn > 0.02f) return true;
+    }
+  }
+  // Solid pure-alpha matte tile (RGB == 0, A == 1) must still select Alpha rather than dark Luminance!
+  if (max_rgb <= 0.001f && mn > 0.98f) return true;
+  return (mx - mn > 0.02f) || (mn < 0.98f);
+}
+
+// Distinct-format UV vs canonical trimmed-DoD coordinate mapping (renderScale-aware!)
+inline void mapMaskCoord(
+    int src_x,
+    int src_y,
+    const OfxRectI& src_rod,
+    const OfxRectI& mask_rod,
+    bool use_uv_remap,
+    double rsx,
+    double rsy,
+    int& mx_out,
+    int& my_out) {
+  if (!use_uv_remap) {
+    mx_out = src_x;
+    my_out = src_y;
+    return;
+  }
+  const double sx1 = static_cast<double>(src_rod.x1) * rsx;
+  const double sy1 = static_cast<double>(src_rod.y1) * rsy;
+  const double sw = std::max(1.0, static_cast<double>(src_rod.x2 - src_rod.x1) * rsx);
+  const double sh = std::max(1.0, static_cast<double>(src_rod.y2 - src_rod.y1) * rsy);
+  const double mx1 = static_cast<double>(mask_rod.x1) * rsx;
+  const double my1 = static_cast<double>(mask_rod.y1) * rsy;
+  const double mw = std::max(1.0, static_cast<double>(mask_rod.x2 - mask_rod.x1) * rsx);
+  const double mh = std::max(1.0, static_cast<double>(mask_rod.y2 - mask_rod.y1) * rsy);
+  const double u = (static_cast<double>(src_x) + 0.5 - sx1) / sw;
+  const double v = (static_cast<double>(src_y) + 0.5 - sy1) / sh;
+  mx_out = static_cast<int>(std::floor(mx1 + u * mw));
+  my_out = static_cast<int>(std::floor(my1 + v * mh));
+}
+
+inline bool shouldUseUvRemap(const OfxRectI& src_rod, const OfxRectI& mask_rod) {
+  const int sw = src_rod.x2 - src_rod.x1;
+  const int sh = src_rod.y2 - src_rod.y1;
+  const int mw = mask_rod.x2 - mask_rod.x1;
+  const int mh = mask_rod.y2 - mask_rod.y1;
+  if (mw <= 0 || mh <= 0 || (mw == sw && mh == sh)) return false;
+  // If mask_rod starts at origin (0,0) like a distinct full-frame format (e.g. 1080p vs 4K), UV-remap;
+  // if mask_rod is a trimmed sub-box inside src_rod (Fusion Polygon/BSpline DoD), sample canonical coords!
+  if (mask_rod.x1 == 0 && mask_rod.y1 == 0 && (mw != sw || mh != sh)) {
+    // Check if it's a standard aspect-matched format (not a corner-aligned tiny DoD)
+    const double ar_s = static_cast<double>(sw) / std::max(1, sh);
+    const double ar_m = static_cast<double>(mw) / std::max(1, mh);
+    if (std::abs(ar_s - ar_m) < 0.08) return true;
+  }
+  return false;
+}
+
+inline void readSrcRgbaPixel(const OFX::Image* img, int x, int y, float& r, float& g, float& b, float& a) {
+  r = g = b = 0.0f;
+  a = 1.0f;
+  if (!img) return;
+  const OfxRectI bd = img->getBounds();
+  if (x < bd.x1 || x >= bd.x2 || y < bd.y1 || y >= bd.y2) return;
+  const void* ptr = img->getPixelAddress(x, y);
+  if (!ptr) return;
+  const OFX::PixelComponentEnum comp = img->getPixelComponents();
+  const OFX::BitDepthEnum depth = img->getPixelDepth();
+  const int ncomp = (comp == OFX::ePixelComponentRGBA) ? 4 : ((comp == OFX::ePixelComponentRGB) ? 3 : 1);
+  auto rd = [&](int c) -> float {
+    if (depth == OFX::eBitDepthFloat) return sanitizeFxPixel(reinterpret_cast<const float*>(ptr)[c]);
+    if (depth == OFX::eBitDepthUShort) return static_cast<float>(reinterpret_cast<const uint16_t*>(ptr)[c]) / 65535.0f;
+    if (depth == OFX::eBitDepthUByte) return static_cast<float>(reinterpret_cast<const uint8_t*>(ptr)[c]) / 255.0f;
+    return 0.0f;
+  };
+  if (ncomp >= 3) {
+    r = rd(0); g = rd(1); b = rd(2);
+    a = (ncomp == 4) ? clamp01Fx(rd(3)) : 1.0f;
+  } else {
+    r = g = b = rd(0);
+    a = 1.0f;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Threaded Real-Time 60fps OFX Render Processor
+// ---------------------------------------------------------------------------
+class FxRenderProcessor : public OFX::MultiThread::Processor {
+ public:
+  OFX::ImageEffect* effect = nullptr;
+  OFX::Image* dst_img = nullptr;
+  OfxRectI render_win{0, 0, 0, 0};
+  const OFX::Image* src_img = nullptr;
+  const OFX::Image* alpha_img = nullptr;
+  const OFX::Image* guide1_img = nullptr;
+  const OFX::Image* guide2_img = nullptr;
+  const CachedFxFrame* fx_frame = nullptr;
+  const std::vector<float>* processed_mask = nullptr;  // optional pre-morphed/feathered mask [win_h * win_w]
+  OfxRectI mask_win{0, 0, 0, 0};
+
+  OfxRectI src_rod{0, 0, 0, 0};
+  OfxRectI alpha_rod{0, 0, 0, 0};
+  OfxRectI g1_rod{0, 0, 0, 0};
+  OfxRectI g2_rod{0, 0, 0, 0};
+  bool uv_alpha = false, uv_g1 = false, uv_g2 = false;
+  bool av_alpha = true, av_g1 = true, av_g2 = true, av_src = false;
+  double render_scale_x = 1.0;
+  double render_scale_y = 1.0;
+
+  int alpha_source_resolved = 0;  // 0=AlphaClip, 1=GuideClips, 2=SourceAlpha, 3=FullFrame
+  int alpha_channel_mode = 0;
+  int guide_channel_mode = 0;
+  bool eff_invert_alpha = false;
+  OutputMode output_mode = OutputMode::CompositeOverSource;
+  bool is_t2v = false;
+  float composite_mix = 1.0f;
+  OklabDelta edge_delta{};
+  int view_mode = 0;  // 0=Final, 1=SplitWipe, 2=GuideOverlay, 3=AlphaMatte, 4=Diff5x
+  float wipe_pos = 0.5f;
+
+  // Optional status badge (only when uncached / input changed)
+  const std::vector<float>* badge_matte = nullptr;
+  int badge_w = 0;
+  int badge_h = 0;
+
+  void multiThreadFunction(unsigned int threadId, unsigned int nThreads) override {
+    const int total_h = render_win.y2 - render_win.y1;
+    if (total_h <= 0 || !dst_img) return;
+    const int rows_per = (total_h + static_cast<int>(nThreads) - 1) / static_cast<int>(nThreads);
+    const int y_lo = render_win.y1 + static_cast<int>(threadId) * rows_per;
+    const int y_hi = std::min(render_win.y2, y_lo + rows_per);
+    if (y_lo >= y_hi) return;
+
+    const int dst_ncomp = (dst_img->getPixelComponents() == OFX::ePixelComponentRGBA) ? 4 : 3;
+    const bool have_fx = (fx_frame != nullptr && fx_frame->width > 0 && fx_frame->height > 0);
+    const double rsx = std::max(0.01, render_scale_x);
+    const double rsy = std::max(0.01, render_scale_y);
+    const double rod_w = std::max(1.0, static_cast<double>(src_rod.x2 - src_rod.x1));
+    const double rod_h = std::max(1.0, static_cast<double>(src_rod.y2 - src_rod.y1));
+
+    for (int y = y_lo; y < y_hi; ++y) {
+      if (effect && effect->abort()) break;
+      for (int x = render_win.x1; x < render_win.x2; ++x) {
+        float sr, sg, sb, sa;
+        readSrcRgbaPixel(src_img, x, y, sr, sg, sb, sa);
+
+        // Compute mask value (either from pre-morphed/feathered buffer or zero-alloc direct sample!)
+        float m = 1.0f;
+        if (processed_mask && x >= mask_win.x1 && x < mask_win.x2 && y >= mask_win.y1 && y < mask_win.y2) {
+          m = (*processed_mask)[static_cast<size_t>(y - mask_win.y1) * (mask_win.x2 - mask_win.x1) +
+                                static_cast<size_t>(x - mask_win.x1)];
+        } else {
+          if (alpha_source_resolved == 0 && alpha_img) {
+            int mx, my;
+            mapMaskCoord(x, y, src_rod, alpha_rod, uv_alpha, rsx, rsy, mx, my);
+            m = readRawMaskPixel(alpha_img, mx, my, alpha_channel_mode, av_alpha);
+          } else if (alpha_source_resolved == 1) {
+            float m1 = 0.0f, m2 = 0.0f;
+            if (guide1_img) {
+              int mx, my;
+              mapMaskCoord(x, y, src_rod, g1_rod, uv_g1, rsx, rsy, mx, my);
+              m1 = readRawMaskPixel(guide1_img, mx, my, guide_channel_mode, av_g1);
+            }
+            if (guide2_img) {
+              int mx, my;
+              mapMaskCoord(x, y, src_rod, g2_rod, uv_g2, rsx, rsy, mx, my);
+              m2 = readRawMaskPixel(guide2_img, mx, my, guide_channel_mode, av_g2);
+            }
+            m = std::max(m1, m2);
+          } else if (alpha_source_resolved == 2) {
+            m = sa;
+          } else {
+            m = 1.0f;
+          }
+          if (eff_invert_alpha) m = 1.0f - m;
+        }
+
+        // Pixel-center renderScale mapping into full-res cached FX frame (top-down in cache, bottom-up in OFX!)
+        float fr = sr, fg = sg, fb = sb;
+        if (have_fx) {
+          const double full_x = (static_cast<double>(x) + 0.5) / rsx - static_cast<double>(src_rod.x1);
+          const double full_y = (static_cast<double>(y) + 0.5) / rsy - static_cast<double>(src_rod.y1);
+          const int fx_x = std::max(0, std::min(fx_frame->width - 1,
+                                                 static_cast<int>(std::floor(full_x * fx_frame->width / rod_w))));
+          const int fx_y_bu = std::max(0, std::min(fx_frame->height - 1,
+                                                   static_cast<int>(std::floor(full_y * fx_frame->height / rod_h))));
+          const int fx_y_td = fx_frame->height - 1 - fx_y_bu;
+          const size_t off = (static_cast<size_t>(fx_y_td) * fx_frame->width + fx_x) * 3ULL;
+          fr = fx_frame->rgb[off + 0];
+          fg = fx_frame->rgb[off + 1];
+          fb = fx_frame->rgb[off + 2];
+          if (edge_delta.valid) {
+            applyEdgeColorMatch(fr, fg, fb, edge_delta);
+          }
+        }
+
+        float or_v = sr, og_v = sg, ob_v = sb, oa_v = sa;
+        if (view_mode == 2) {
+          // Live Guide Mask Overlay (cyan/magenta tint showing active generation region before/after processing!)
+          const float o = 0.45f * clamp01Fx(m);
+          or_v = sr * (1.0f - o) + 0.15f * o;
+          og_v = sg * (1.0f - o) + 0.85f * o;
+          ob_v = sb * (1.0f - o) + 1.00f * o;
+          oa_v = 1.0f;
+        } else if (view_mode == 3) {
+          // Live Effect Alpha Matte preview
+          float mv = clamp01Fx(m * composite_mix);
+          or_v = og_v = ob_v = mv;
+          oa_v = 1.0f;
+        } else if (have_fx) {
+          combineFxPixel(output_mode, is_t2v, sr, sg, sb, sa, fr, fg, fb, m, composite_mix, or_v, og_v, ob_v, oa_v);
+          if (view_mode == 1) {
+            // Split Wipe (Source | Output)
+            const double norm_x = ((static_cast<double>(x) + 0.5) / rsx - static_cast<double>(src_rod.x1)) / rod_w;
+            if (norm_x < static_cast<double>(wipe_pos)) {
+              or_v = sr; og_v = sg; ob_v = sb; oa_v = sa;
+            }
+          } else if (view_mode == 4) {
+            // Difference Heatmap (5x)
+            or_v = clamp01Fx(std::abs(or_v - sr) * 5.0f);
+            og_v = clamp01Fx(std::abs(og_v - sg) * 5.0f);
+            ob_v = clamp01Fx(std::abs(ob_v - sb) * 5.0f);
+            oa_v = 1.0f;
+          }
+        } else if (badge_matte && badge_w > 0 && badge_h > 0) {
+          const double full_x = (static_cast<double>(x) + 0.5) / rsx - static_cast<double>(src_rod.x1);
+          const double full_y = (static_cast<double>(y) + 0.5) / rsy - static_cast<double>(src_rod.y1);
+          const int bx = std::max(0, std::min(badge_w - 1, static_cast<int>(std::floor(full_x * badge_w / rod_w))));
+          const int by_bu = std::max(0, std::min(badge_h - 1, static_cast<int>(std::floor(full_y * badge_h / rod_h))));
+          const int by_td = badge_h - 1 - by_bu;
+          const float bm = (*badge_matte)[static_cast<size_t>(by_td) * badge_w + bx];
+          if (bm > 0.5f) {
+            or_v = 1.0f; og_v = 0.85f; ob_v = 0.15f; oa_v = 1.0f;
+          }
+        }
+
+        void* dst_ptr = dst_img->getPixelAddress(x, y);
+        if (dst_ptr) {
+          const OFX::BitDepthEnum dst_depth = dst_img->getPixelDepth();
+          if (dst_depth == OFX::eBitDepthFloat) {
+            float* dst = reinterpret_cast<float*>(dst_ptr);
+            dst[0] = or_v;
+            dst[1] = og_v;
+            dst[2] = ob_v;
+            if (dst_ncomp == 4) dst[3] = oa_v;
+          } else if (dst_depth == OFX::eBitDepthUShort) {
+            uint16_t* dst = reinterpret_cast<uint16_t*>(dst_ptr);
+            dst[0] = static_cast<uint16_t>(std::lround(clamp01Fx(or_v) * 65535.0f));
+            dst[1] = static_cast<uint16_t>(std::lround(clamp01Fx(og_v) * 65535.0f));
+            dst[2] = static_cast<uint16_t>(std::lround(clamp01Fx(ob_v) * 65535.0f));
+            if (dst_ncomp == 4) dst[3] = static_cast<uint16_t>(std::lround(clamp01Fx(oa_v) * 65535.0f));
+          } else if (dst_depth == OFX::eBitDepthUByte) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(dst_ptr);
+            dst[0] = static_cast<uint8_t>(std::lround(clamp01Fx(or_v) * 255.0f));
+            dst[1] = static_cast<uint8_t>(std::lround(clamp01Fx(og_v) * 255.0f));
+            dst[2] = static_cast<uint8_t>(std::lround(clamp01Fx(ob_v) * 255.0f));
+            if (dst_ncomp == 4) dst[3] = static_cast<uint8_t>(std::lround(clamp01Fx(oa_v) * 255.0f));
+          }
+        }
+      }
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// LTX-FX OpenFX Effect Instance
+// ---------------------------------------------------------------------------
+class LtxFxPlugin : public OFX::ImageEffect {
+ public:
+  explicit LtxFxPlugin(OfxImageEffectHandle handle) : OFX::ImageEffect(handle) {
+    dstClip_ = fetchClip(kOfxImageEffectOutputClipName);
+    srcClip_ = fetchClip(kOfxImageEffectSimpleSourceClipName);
+    if (getContext() == OFX::eContextGeneral) {
+      guide1Clip_ = fetchClip(kClipGuideMask);
+      guide2Clip_ = fetchClip(kClipGuideMask2);
+      alphaClip_ = fetchClip(kClipAlphaMask);
+    }
+
+    pPrompt_ = fetchStringParam(kPPrompt);
+    pAutoEnhance_ = fetchBooleanParam(kPAutoEnhance);
+    pEnhancedPrompt_ = fetchStringParam(kPEnhancedPrompt);
+    pFxMode_ = fetchChoiceParam(kPFxMode);
+    pMaskGenMode_ = fetchChoiceParam(kPMaskGenMode);
+    pAiStrength_ = fetchDoubleParam(kPAiStrength);
+    pQuality_ = fetchChoiceParam(kPQuality);
+    pWorkScale_ = fetchChoiceParam(kPWorkScale);
+    pStatus_ = fetchStringParam(kPStatus);
+    pShowBadge_ = fetchBooleanParam(kPShowBadge);
+
+    pGuideSource_ = fetchChoiceParam(kPGuideSource);
+    pGuideChannel_ = fetchChoiceParam(kPGuideChannel);
+    pGuideExpand_ = fetchIntParam(kPGuideExpand);
+    pInvertGuide_ = fetchBooleanParam(kPInvertGuide);
+
+    pAlphaSource_ = fetchChoiceParam(kPAlphaSource);
+    pAlphaChannel_ = fetchChoiceParam(kPAlphaChannel);
+    pOutputMode_ = fetchChoiceParam(kPOutputMode);
+    pCompositeMix_ = fetchDoubleParam(kPCompositeMix);
+    pAlphaExpand_ = fetchIntParam(kPAlphaExpand);
+    pAlphaFeather_ = fetchIntParam(kPAlphaFeather);
+    pInvertAlpha_ = fetchBooleanParam(kPInvertAlpha);
+    pEdgeColorMatch_ = fetchDoubleParam(kPEdgeColorMatch);
+    pViewMode_ = fetchChoiceParam(kPViewMode);
+    pWipePos_ = fetchDoubleParam(kPWipePos);
+
+    pCustomRange_ = fetchBooleanParam(kPCustomRange);
+    pFirstFrame_ = fetchIntParam(kPFirstFrame);
+    pLastFrame_ = fetchIntParam(kPLastFrame);
+    pChunkSize_ = fetchChoiceParam(kPChunkSize);
+    pSampler_ = fetchChoiceParam(kPSampler);
+    pVaePrec_ = fetchChoiceParam(kPVaePrec);
+    pSeed_ = fetchIntParam(kPSeed);
+    pUnload_ = fetchBooleanParam(kPUnload);
+    pModelDir_ = fetchStringParam(kPModelDir);
+    pCacheDir_ = fetchStringParam(kPCacheDir);
+    pCacheCap_ = fetchDoubleParam(kPCacheCap);
+#if LTXAG_DEV_BUILD
+    pUseDummy_ = fetchBooleanParam(kPUseDummy);
+    pPython_ = fetchStringParam(kPPython);
+#endif
+    pNodeId_ = fetchStringParam(kPNodeId);
+    pActiveJobId_ = fetchStringParam(kPActiveJobId);
+    pRefreshTick_ = fetchIntParam(kPRefreshTick);
+
+    // Initialize empty nodeId / modelDir / cacheDir ONCE without ever clobbering saved project values!
+    std::string nid;
+    pNodeId_->getValue(nid);
+    if (nid.empty()) pNodeId_->setValue(randomHexId24());
+
+    std::string mdir, cdir;
+    pModelDir_->getValue(mdir);
+    pCacheDir_->getValue(cdir);
+    if (mdir.empty()) pModelDir_->setValue(defaultFxModelDir());
+    if (cdir.empty()) pCacheDir_->setValue(defaultFxCacheDir());
+
+    updateDynamicUiState();
+  }
+
+  bool safeGetSourceRod(double time, OfxRectD& rod, double fallback_time = -1e30) const {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    try {
+      rod = srcClip_->getRegionOfDefinition(time);
+      if (rod.x2 > rod.x1 && rod.y2 > rod.y1) return true;
+    } catch (...) {}
+    if (fallback_time > -1e29 && std::abs(fallback_time - time) > 1e-6) {
+      try {
+        rod = srcClip_->getRegionOfDefinition(fallback_time);
+        if (rod.x2 > rod.x1 && rod.y2 > rod.y1) return true;
+      } catch (...) {}
+    }
+    try {
+      std::unique_ptr<OFX::Image> probe(srcClip_->fetchImage(time));
+      if (probe) {
+        OfxRectI b = probe->getBounds();
+        if (b.x2 > b.x1 && b.y2 > b.y1) {
+          rod = {static_cast<double>(b.x1), static_cast<double>(b.y1),
+                 static_cast<double>(b.x2), static_cast<double>(b.y2)};
+          return true;
+        }
+      }
+    } catch (...) {}
+    return false;
+  }
+
+  void computeCompFrameRange(double cur_time, int& out_first, int& out_last) {
+    OfxRangeD sr{cur_time, cur_time};
+    try { sr = srcClip_->getFrameRange(); } catch (...) {}
+    double lo = sr.min;
+    double hi = sr.max;
+    if (hi < lo) hi = lo;
+
+    // Intersect with timeline bounds and dstClip range if available (prevents source-handle overshoot in Resolve!)
+    double tl_lo = 0.0, tl_hi = -1.0;
+    try { timeLineGetBounds(tl_lo, tl_hi); } catch (...) {}
+    if (tl_hi >= tl_lo && (tl_hi - tl_lo) < (hi - lo) + 0.5) {
+      if (tl_lo > lo) lo = tl_lo;
+      if (tl_hi < hi) hi = tl_hi;
+    }
+    if (dstClip_) {
+      try {
+        OfxRangeD dr = dstClip_->getFrameRange();
+        if (dr.max >= dr.min && (dr.max - dr.min) < (hi - lo) + 0.5) {
+          if (dr.min > lo) lo = dr.min;
+          if (dr.max < hi) hi = dr.max;
+        }
+      } catch (...) {}
+    }
+    if (hi < lo) hi = lo;
+
+    out_first = static_cast<int>(std::llround(lo));
+    out_last = static_cast<int>(std::llround(hi));
+
+    // Defensive boundary probe: Resolve/Fusion sometimes reports exclusive end frame (e.g. 271 on 270f clip)
+    if (out_last > out_first) {
+      bool end_ok = false;
+      try {
+        std::unique_ptr<OFX::Image> p(srcClip_->fetchImage(static_cast<double>(out_last)));
+        end_ok = (p != nullptr);
+      } catch (...) { end_ok = false; }
+      if (!end_ok) {
+        try {
+          std::unique_ptr<OFX::Image> p2(srcClip_->fetchImage(static_cast<double>(out_last - 1)));
+          if (p2) out_last -= 1;
+        } catch (...) {}
+      }
+    }
+  }
+
+  bool getRegionOfDefinition(const OFX::RegionOfDefinitionArguments& args, OfxRectD& rod) override {
+    // Strictly return Source RoD (never the OpenFX General-context union of all 4 clips!)
+    return safeGetSourceRod(args.time, rod);
+  }
+
+  void getClipPreferences(OFX::ClipPreferencesSetter& prefs) override {
+    // Unconditionally request RGBA output so Premultiplied & Straight Alpha modes ALWAYS work on RGB sources!
+    if (dstClip_) {
+      prefs.setClipComponents(*dstClip_, OFX::ePixelComponentRGBA);
+      if (OFX::getImageEffectHostDescription()->supportsMultipleClipDepths) {
+        prefs.setClipBitDepth(*dstClip_, OFX::eBitDepthFloat);
+      }
+    }
+    if (srcClip_ && OFX::getImageEffectHostDescription()->supportsMultipleClipDepths) {
+      prefs.setClipBitDepth(*srcClip_, OFX::eBitDepthFloat);
+    }
+    prefs.setOutputFrameVarying(true);
+  }
+
+  void getRegionsOfInterest(const OFX::RegionsOfInterestArguments& args, OFX::RegionOfInterestSetter& rois) override {
+    const int view_mode = getChoice(pViewMode_);
+    const int a_exp = std::abs(getInt(pAlphaExpand_));
+    const int a_fea = std::max(0, getInt(pAlphaFeather_));
+    const int g_exp = std::abs(getInt(pGuideExpand_));
+    const double ecm = getDbl(pEdgeColorMatch_);
+    const double rsx = std::max(0.05, args.renderScale.x);
+    const double rsy = std::max(0.05, args.renderScale.y);
+
+    const double pad_ax = static_cast<double>(a_exp + 2 * a_fea + 4) / rsx;
+    const double pad_ay = static_cast<double>(a_exp + 2 * a_fea + 4) / rsy;
+    const double pad_gx = static_cast<double>(std::max(a_exp + 2 * a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsx;
+    const double pad_gy = static_cast<double>(std::max(a_exp + 2 * a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsy;
+
+    OfxRectD src_rod{};
+    const bool has_rod = safeGetSourceRod(args.time, src_rod);
+    const bool need_full_rod = (ecm > 0.001 && has_rod);
+
+    auto padRect = [](const OfxRectD& r, double px, double py) -> OfxRectD {
+      return {r.x1 - px, r.y1 - py, r.x2 + px, r.y2 + py};
+    };
+
+    if (srcClip_ && srcClip_->isConnected()) {
+      const int asrc = getChoice(pAlphaSource_);
+      if (need_full_rod) {
+        rois.setRegionOfInterest(*srcClip_, src_rod);
+      } else if (asrc == 3) {
+        rois.setRegionOfInterest(*srcClip_, padRect(args.regionOfInterest, pad_ax, pad_ay));
+      } else {
+        rois.setRegionOfInterest(*srcClip_, args.regionOfInterest);
+      }
+    }
+    if (alphaClip_ && alphaClip_->isConnected()) {
+      rois.setRegionOfInterest(*alphaClip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_ax, pad_ay));
+    }
+    if (guide1Clip_ && guide1Clip_->isConnected()) {
+      rois.setRegionOfInterest(*guide1Clip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_gx, pad_gy));
+    }
+    if (guide2Clip_ && guide2Clip_->isConnected()) {
+      rois.setRegionOfInterest(*guide2Clip_, need_full_rod ? src_rod : padRect(args.regionOfInterest, pad_gx, pad_gy));
+    }
+  }
+
+  void changedClip(const OFX::InstanceChangedArgs&, const std::string&) override {
+    updateDynamicUiState();
+  }
+
+  void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName) override {
+    if (inChangedParam_) return;
+    struct Guard {
+      bool& f;
+      explicit Guard(bool& b) : f(b) { f = true; }
+      ~Guard() { f = false; }
+    } guard(inChangedParam_);
+
+    try {
+      if (paramName == kPFxMode || paramName == kPMaskGenMode || paramName == kPGuideSource || paramName == kPCustomRange) {
+        updateDynamicUiState();
+      } else if (paramName == kPModelDir || paramName == kPCacheDir) {
+        std::string md, cd;
+        pModelDir_->getValue(md);
+        pCacheDir_->getValue(cd);
+        saveFxUserConfig(md, cd);
+      } else if (paramName == kPProcess && args.reason == OFX::eChangeUserEdit) {
+        onProcessClicked(args.time);
+      } else if (paramName == kPCancel && args.reason == OFX::eChangeUserEdit) {
+        onCancelClicked();
+      } else if (paramName == kPRefresh && args.reason == OFX::eChangeUserEdit) {
+        pollJobStatusOnUiThread();
+        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+      } else if (paramName == kPPurgeNode && args.reason == OFX::eChangeUserEdit) {
+        std::string cd;
+        pCacheDir_->getValue(cd);
+        purgeFxFrameCache(cd, /*include_prompt_cache=*/false);
+        pStatus_->setValue("Purged LTX-FX frame cache (prompt cache preserved).");
+        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+      } else if (paramName == kPPurgeAll && args.reason == OFX::eChangeUserEdit) {
+        std::string cd;
+        pCacheDir_->getValue(cd);
+        purgeFxFrameCache(cd, /*include_prompt_cache=*/true);
+        pStatus_->setValue("Purged all LTX-FX frame & prompt caches.");
+        pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+      }
+    } catch (const std::exception& e) {
+      try { pStatus_->setValue(std::string("Plugin error: ") + e.what()); } catch (...) {}
+    } catch (...) {
+      try { pStatus_->setValue("Unexpected plugin error in changedParam."); } catch (...) {}
+    }
+  }
+
+  void render(const OFX::RenderArguments& args) override {
+    std::unique_ptr<OFX::Image> dst(dstClip_->fetchImage(args.time));
+    std::unique_ptr<OFX::Image> src(srcClip_ && srcClip_->isConnected() ? srcClip_->fetchImage(args.time) : nullptr);
+    if (!dst || !src) return;
+
+    auto fetchAuxWithStillFallback = [&](OFX::Clip* c, double& out_t) -> std::unique_ptr<OFX::Image> {
+      out_t = args.time;
+      if (!c || !c->isConnected()) return nullptr;
+      try {
+        OfxRangeD r = c->getFrameRange();
+        if (r.max >= r.min && std::abs(r.max - r.min) < 0.5) {
+          out_t = r.min;  // Single-frame still mask (PNG/Polygon)!
+        }
+      } catch (...) {}
+      try { return std::unique_ptr<OFX::Image>(c->fetchImage(out_t)); } catch (...) { return nullptr; }
+    };
+    double t_g1 = args.time, t_g2 = args.time, t_am = args.time;
+    std::unique_ptr<OFX::Image> g1 = fetchAuxWithStillFallback(guide1Clip_, t_g1);
+    std::unique_ptr<OFX::Image> g2 = fetchAuxWithStillFallback(guide2Clip_, t_g2);
+    std::unique_ptr<OFX::Image> am = fetchAuxWithStillFallback(alphaClip_, t_am);
+
+    const double rsx_safe = std::max(0.01, args.renderScale.x);
+    const double rsy_safe = std::max(0.01, args.renderScale.y);
+    OfxRectD src_rod_d{};
+    if (!safeGetSourceRod(args.time, src_rod_d)) {
+      OfxRectI sb = src->getBounds();
+      src_rod_d = {static_cast<double>(sb.x1) / rsx_safe, static_cast<double>(sb.y1) / rsy_safe,
+                   static_cast<double>(sb.x2) / rsx_safe, static_cast<double>(sb.y2) / rsy_safe};
+    }
+    const OfxRectI src_rod = rectDToI(src_rod_d);
+
+    auto getClipRod = [&](OFX::Clip* c, double ct, const OFX::Image* img) -> OfxRectI {
+      if (c && c->isConnected()) {
+        try {
+          OfxRectD r = c->getRegionOfDefinition(ct);
+          if (r.x2 > r.x1 && r.y2 > r.y1) return rectDToI(r);
+        } catch (...) {}
+      }
+      if (img) {
+        OfxRectI b = img->getBounds();
+        return {static_cast<int>(std::floor(b.x1 / rsx_safe)), static_cast<int>(std::floor(b.y1 / rsy_safe)),
+                static_cast<int>(std::ceil(b.x2 / rsx_safe)), static_cast<int>(std::ceil(b.y2 / rsy_safe))};
+      }
+      return src_rod;
+    };
+    const OfxRectI g1_rod = getClipRod(guide1Clip_, t_g1, g1.get());
+    const OfxRectI g2_rod = getClipRod(guide2Clip_, t_g2, g2.get());
+    const OfxRectI am_rod = getClipRod(alphaClip_, t_am, am.get());
+    const bool uv_g1 = shouldUseUvRemap(src_rod, g1_rod);
+    const bool uv_g2 = shouldUseUvRemap(src_rod, g2_rod);
+    const bool uv_am = shouldUseUvRemap(src_rod, am_rod);
+
+    const int g_ch_mode = getChoice(pGuideChannel_);
+    const int a_ch_mode = getChoice(pAlphaChannel_);
+    const bool av_g1 = detectImageAlphaVaries(g1.get());
+    const bool av_g2 = detectImageAlphaVaries(g2.get());
+    const bool av_am = detectImageAlphaVaries(am.get());
+    const bool av_src = detectImageAlphaVaries(src.get());
+
+    const int frame = static_cast<int>(std::llround(args.time));
+    std::string node_id, cache_dir;
+    pNodeId_->getValue(node_id);
+    pCacheDir_->getValue(cache_dir);
+
+    const std::string resolved_mode = resolveEffectiveFxMode();
+    const std::string sig = buildParamSignature(resolved_mode);
+    const std::string key = fxFrameCacheKey(node_id, frame, sig, 0);
+
+    CachedFxFrame cached_fx;
+    bool have_valid_fx = false;
+    std::string badge_caption = "NOT PROCESSED";
+
+    // Only run full-frame thumb validation when src bounds cover full scaled src_rod (never falsely reject tiles!)
+    const OfxRectI sb_live = src->getBounds();
+    const int exp_x1 = static_cast<int>(std::floor(src_rod.x1 * rsx_safe));
+    const int exp_y1 = static_cast<int>(std::floor(src_rod.y1 * rsy_safe));
+    const int exp_x2 = static_cast<int>(std::floor(src_rod.x2 * rsx_safe));
+    const int exp_y2 = static_cast<int>(std::floor(src_rod.y2 * rsy_safe));
+    const bool src_covers_full_rod =
+        (sb_live.x1 <= exp_x1 + 1 && sb_live.y1 <= exp_y1 + 1 &&
+         sb_live.x2 >= exp_x2 - 1 && sb_live.y2 >= exp_y2 - 1);
+
+    if (readCachedFxFrame(cache_dir, key, cached_fx)) {
+      FxThumb4Ch disk_th;
+      if (src_covers_full_rod && readCachedFxThumb(cache_dir, key, disk_th)) {
+        const bool check_mask = (resolved_mode == "masked_region" || resolved_mode == "background_replace");
+        FxThumb4Ch live_th = buildLiveThumb(
+            src.get(), g1.get(), g2.get(), src_rod, g1_rod, g2_rod, uv_g1, uv_g2,
+            g_ch_mode, av_g1, av_g2, av_src, check_mask, rsx_safe, rsy_safe);
+        if (fxThumbsMatch(disk_th, live_th, check_mask)) {
+          have_valid_fx = true;
+        } else {
+          badge_caption = "INPUT CHANGED";
+        }
+      } else {
+        have_valid_fx = true;
+      }
+    } else {
+      std::string active_job;
+      pActiveJobId_->getValue(active_job);
+      if (!active_job.empty()) {
+        FxJobStatus js = readFxJobStatusJson(cache_dir + "/jobs/" + active_job + ".json");
+        if (js.valid && js.state == "running") badge_caption = "PROCESSING";
+      }
+    }
+
+    // Populate GlobalMaskCaptureCache ONLY when uncached AND full-scale full-frame (zero 60fps playback overhead, never partial tile!)
+    const bool win_covers_full =
+        (args.renderWindow.x1 <= src_rod.x1 && args.renderWindow.y1 <= src_rod.y1 &&
+         args.renderWindow.x2 >= src_rod.x2 && args.renderWindow.y2 >= src_rod.y2);
+    if (!have_valid_fx && win_covers_full &&
+        std::abs(args.renderScale.x - 1.0) < 0.01 && std::abs(args.renderScale.y - 1.0) < 0.01) {
+      const int fw = src_rod.x2 - src_rod.x1;
+      const int fh = src_rod.y2 - src_rod.y1;
+      if (fw > 0 && fh > 0 && fw <= 8192 && fh <= 8192) {
+        auto captureSlot = [&](int slot, const OFX::Image* mimg, const OfxRectI& mrod, bool uv, bool av) {
+          if (!mimg) return;
+          std::vector<float> buf(static_cast<size_t>(fw) * fh, 0.0f);
+          for (int y = 0; y < fh; ++y) {
+            for (int x = 0; x < fw; ++x) {
+              int mx, my;
+              mapMaskCoord(src_rod.x1 + x, src_rod.y1 + y, src_rod, mrod, uv, 1.0, 1.0, mx, my);
+              buf[static_cast<size_t>(y) * fw + x] = readRawMaskPixel(mimg, mx, my, g_ch_mode, av);
+            }
+          }
+          GlobalMaskCaptureCache::instance().put(node_id, slot, frame, fw, fh, std::move(buf));
+        };
+        if (g1) captureSlot(0, g1.get(), g1_rod, uv_g1, av_g1);
+        if (g2) captureSlot(1, g2.get(), g2_rod, uv_g2, av_g2);
+      }
+    }
+
+    // Resolve AlphaMask source & effective polarity (auto-handles Background Replacement!)
+    const int view_mode = getChoice(pViewMode_);
+    const int a_src_param = getChoice(pAlphaSource_);
+    const bool inv_guide = getBool(pInvertGuide_);
+    const bool inv_alpha = getBool(pInvertAlpha_);
+
+    int alpha_src_resolved = 3;  // 0=AlphaClip, 1=GuideClips, 2=SourceAlpha, 3=Full
+    bool uses_guide_polarity = false;
+    if (view_mode == 2) {
+      // Guide Mask Overlay always displays the active generation mask!
+      const bool has_guide_clip = (g1 != nullptr || g2 != nullptr);
+      const int gsrc = getChoice(pGuideSource_);
+      if (gsrc == 1 || (gsrc == 0 && has_guide_clip)) alpha_src_resolved = 1;
+      else if (gsrc == 2 || (gsrc == 0 && av_src)) alpha_src_resolved = 2;
+      else alpha_src_resolved = 3;
+      uses_guide_polarity = true;
+    } else {
+      if (a_src_param == 1) alpha_src_resolved = am ? 0 : 3;
+      else if (a_src_param == 2) { alpha_src_resolved = (g1 || g2) ? 1 : 3; uses_guide_polarity = true; }
+      else if (a_src_param == 3) alpha_src_resolved = 2;
+      else if (a_src_param == 4) alpha_src_resolved = 3;
+      else {
+        // Auto: AlphaMask -> GuideMask(s) -> Full Frame
+        if (am) alpha_src_resolved = 0;
+        else if (g1 || g2) { alpha_src_resolved = 1; uses_guide_polarity = true; }
+        else alpha_src_resolved = 3;
+      }
+    }
+
+    bool eff_invert = inv_alpha;
+    if (view_mode == 2) {
+      eff_invert = (resolved_mode == "background_replace") ^ inv_guide;
+    } else if (uses_guide_polarity) {
+      eff_invert = ((resolved_mode == "background_replace") ^ inv_guide) ^ inv_alpha;
+    }
+
+    // Real-time O(1) van Herk expand/erode + row-major 2-pass box feather (zero-alloc bypass when 0,0!)
+    const int req_exp = (view_mode == 2) ? getInt(pGuideExpand_) : getInt(pAlphaExpand_);
+    const int req_fea = (view_mode == 2) ? 0 : std::max(0, getInt(pAlphaFeather_));
+    const int exp_rx = static_cast<int>(std::lround(req_exp * args.renderScale.x));
+    const int exp_ry = static_cast<int>(std::lround(req_exp * args.renderScale.y));
+    const int fea_rx = static_cast<int>(std::lround(req_fea * args.renderScale.x));
+    const int fea_ry = static_cast<int>(std::lround(req_fea * args.renderScale.y));
+    const double ecm_strength = getDbl(pEdgeColorMatch_);
+
+    std::vector<float> proc_mask;
+    OfxRectI mask_win = args.renderWindow;
+    const bool need_mask_buf =
+        (alpha_src_resolved != 3) && (exp_rx != 0 || exp_ry != 0 || fea_rx > 0 || fea_ry > 0);
+
+    auto sampleMaskAt = [&](int sx, int sy) -> float {
+      float mv = 1.0f;
+      if (alpha_src_resolved == 0 && am) {
+        int mx, my;
+        mapMaskCoord(sx, sy, src_rod, am_rod, uv_am, rsx_safe, rsy_safe, mx, my);
+        mv = readRawMaskPixel(am.get(), mx, my, a_ch_mode, av_am);
+      } else if (alpha_src_resolved == 1) {
+        float m1 = 0.0f, m2 = 0.0f;
+        if (g1) { int mx, my; mapMaskCoord(sx, sy, src_rod, g1_rod, uv_g1, rsx_safe, rsy_safe, mx, my); m1 = readRawMaskPixel(g1.get(), mx, my, g_ch_mode, av_g1); }
+        if (g2) { int mx, my; mapMaskCoord(sx, sy, src_rod, g2_rod, uv_g2, rsx_safe, rsy_safe, mx, my); m2 = readRawMaskPixel(g2.get(), mx, my, g_ch_mode, av_g2); }
+        mv = std::max(m1, m2);
+      } else if (alpha_src_resolved == 2) {
+        float r, g, b, a;
+        readSrcRgbaPixel(src.get(), sx, sy, r, g, b, a);
+        mv = a;
+      }
+      if (eff_invert) mv = 1.0f - mv;
+      return clamp01Fx(mv);
+    };
+
+    if (need_mask_buf) {
+      const int pad_x = std::abs(exp_rx) + 2 * fea_rx + 2;
+      const int pad_y = std::abs(exp_ry) + 2 * fea_ry + 2;
+      mask_win = {args.renderWindow.x1 - pad_x, args.renderWindow.y1 - pad_y,
+                  args.renderWindow.x2 + pad_x, args.renderWindow.y2 + pad_y};
+      const int mw = mask_win.x2 - mask_win.x1;
+      const int mh = mask_win.y2 - mask_win.y1;
+      proc_mask.resize(static_cast<size_t>(mw) * mh);
+      for (int y = 0; y < mh; ++y) {
+        const int sy = mask_win.y1 + y;
+        for (int x = 0; x < mw; ++x) {
+          proc_mask[static_cast<size_t>(y) * mw + x] = sampleMaskAt(mask_win.x1 + x, sy);
+        }
+      }
+      if (exp_rx != 0 || exp_ry != 0) {
+        vanHerkMorph2D(proc_mask, mw, mh, exp_rx, exp_ry, eff_invert ? 1.0f : 0.0f);
+      }
+      if (fea_rx > 0 || fea_ry > 0) {
+        boxFeather2Pass2D(proc_mask, mw, mh, fea_rx, fea_ry);
+      }
+    }
+
+    // Tile-invariant Edge Color Match (always runs over full src->getBounds(), which getRegionsOfInterest expanded to src_rod!)
+    OklabDelta edge_delta{};
+    if (have_valid_fx && ecm_strength > 0.001 && alpha_src_resolved != 3) {
+      const OfxRectI sb = src->getBounds();
+      const int sb_w = sb.x2 - sb.x1;
+      const int sb_h = sb.y2 - sb.y1;
+      if (sb_w > 0 && sb_h > 0) {
+        const int stp = std::max(1, sb_w / 160);
+        const int sw = (sb_w + stp - 1) / stp;
+        const int sh = (sb_h + stp - 1) / stp;
+        std::vector<float> s_sub(static_cast<size_t>(sw) * sh * 3ULL);
+        std::vector<float> f_sub(static_cast<size_t>(sw) * sh * 3ULL);
+        std::vector<float> m_sub(static_cast<size_t>(sw) * sh);
+        const double rod_w = std::max(1.0, static_cast<double>(src_rod.x2 - src_rod.x1));
+        const double rod_h = std::max(1.0, static_cast<double>(src_rod.y2 - src_rod.y1));
+        for (int iy = 0; iy < sh; ++iy) {
+          int sy = sb.y1 + std::min(sb_h - 1, iy * stp);
+          for (int ix = 0; ix < sw; ++ix) {
+            int sx = sb.x1 + std::min(sb_w - 1, ix * stp);
+            float sr, sg, sb2, sa;
+            readSrcRgbaPixel(src.get(), sx, sy, sr, sg, sb2, sa);
+            size_t o = (static_cast<size_t>(iy) * sw + ix) * 3ULL;
+            s_sub[o + 0] = sr; s_sub[o + 1] = sg; s_sub[o + 2] = sb2;
+            const double full_x = (static_cast<double>(sx) + 0.5) / rsx_safe - static_cast<double>(src_rod.x1);
+            const double full_y = (static_cast<double>(sy) + 0.5) / rsy_safe - static_cast<double>(src_rod.y1);
+            const int fx_x = std::max(0, std::min(cached_fx.width - 1, static_cast<int>(std::floor(full_x * cached_fx.width / rod_w))));
+            const int fx_y_td = cached_fx.height - 1 - std::max(0, std::min(cached_fx.height - 1, static_cast<int>(std::floor(full_y * cached_fx.height / rod_h))));
+            const size_t fo = (static_cast<size_t>(fx_y_td) * cached_fx.width + fx_x) * 3ULL;
+            f_sub[o + 0] = cached_fx.rgb[fo + 0];
+            f_sub[o + 1] = cached_fx.rgb[fo + 1];
+            f_sub[o + 2] = cached_fx.rgb[fo + 2];
+            m_sub[static_cast<size_t>(iy) * sw + ix] = sampleMaskAt(sx, sy);
+          }
+        }
+        const int sub_ex = static_cast<int>(std::lround(static_cast<double>(exp_rx) / stp));
+        const int sub_ey = static_cast<int>(std::lround(static_cast<double>(exp_ry) / stp));
+        const int sub_fx = std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max(fea_rx, stp)) / stp)));
+        const int sub_fy = std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max(fea_ry, stp)) / stp)));
+        if (sub_ex != 0 || sub_ey != 0) vanHerkMorph2D(m_sub, sw, sh, sub_ex, sub_ey, eff_invert ? 1.0f : 0.0f);
+        boxFeather2Pass2D(m_sub, sw, sh, sub_fx, sub_fy);
+        edge_delta = computeEdgeColorMatchDelta(s_sub.data(), f_sub.data(), m_sub.data(), sw, sh, static_cast<float>(ecm_strength));
+      }
+    }
+
+    // Small fixed-size status badge buffer (320x180 -> only 230 KB instead of 4K allocation!)
+    std::vector<float> badge;
+    int bw = 0, bh = 0;
+    if (!have_valid_fx && getBool(pShowBadge_) && view_mode != 2 && view_mode != 3) {
+      bw = 320;
+      bh = 180;
+      badge.assign(static_cast<size_t>(bw) * bh, 0.0f);
+      ltxag::drawMarker(badge, bw, bh, badge_caption);
+    }
+
+    FxRenderProcessor proc;
+    proc.effect = this;
+    proc.dst_img = dst.get();
+    proc.render_win = args.renderWindow;
+    proc.src_img = src.get();
+    proc.alpha_img = am.get();
+    proc.guide1_img = g1.get();
+    proc.guide2_img = g2.get();
+    proc.fx_frame = have_valid_fx ? &cached_fx : nullptr;
+    proc.processed_mask = proc_mask.empty() ? nullptr : &proc_mask;
+    proc.mask_win = mask_win;
+    proc.src_rod = src_rod;
+    proc.alpha_rod = am_rod;
+    proc.g1_rod = g1_rod;
+    proc.g2_rod = g2_rod;
+    proc.uv_alpha = uv_am;
+    proc.uv_g1 = uv_g1;
+    proc.uv_g2 = uv_g2;
+    proc.av_alpha = av_am;
+    proc.av_g1 = av_g1;
+    proc.av_g2 = av_g2;
+    proc.av_src = av_src;
+    proc.render_scale_x = args.renderScale.x;
+    proc.render_scale_y = args.renderScale.y;
+    proc.alpha_source_resolved = alpha_src_resolved;
+    proc.alpha_channel_mode = a_ch_mode;
+    proc.guide_channel_mode = g_ch_mode;
+    proc.eff_invert_alpha = eff_invert;
+    proc.output_mode = static_cast<OutputMode>(std::max(0, std::min(3, getChoice(pOutputMode_))));
+    proc.is_t2v = (resolved_mode == "text_to_video");
+    proc.composite_mix = static_cast<float>(getDbl(pCompositeMix_));
+    proc.edge_delta = edge_delta;
+    proc.view_mode = view_mode;
+    proc.wipe_pos = static_cast<float>(getDbl(pWipePos_));
+    proc.badge_matte = badge.empty() ? nullptr : &badge;
+    proc.badge_w = bw;
+    proc.badge_h = bh;
+    proc.multiThread();
+  }
+
+ private:
+  void updateDynamicUiState() {
+    const int mode = getChoice(pFxMode_);
+    const int gen_mode = getChoice(pMaskGenMode_);
+    const bool has_guide = (guide1Clip_ && guide1Clip_->isConnected()) || (guide2Clip_ && guide2Clip_->isConnected());
+    const bool is_t2v = (mode == 5);
+    const bool is_masked_or_i2v = (mode == 1 || mode == 2 || mode == 4 || (mode == 0 && has_guide));
+    const bool full_synth = (gen_mode == 0);
+    // Grey out AI Denoise Strength whenever it is not active (T2V or Full Synthesis in mask/I2V!)
+    pAiStrength_->setEnabled(!is_t2v && !(is_masked_or_i2v && full_synth));
+    pMaskGenMode_->setEnabled(!is_t2v && mode != 3);
+
+    const bool custom_r = getBool(pCustomRange_);
+    pFirstFrame_->setEnabled(custom_r);
+    pLastFrame_->setEnabled(custom_r);
+  }
+
+  std::string resolveEffectiveFxMode() const {
+    const int mode = getChoice(pFxMode_);
+    if (mode == 1) return "masked_region";
+    if (mode == 2) return "background_replace";
+    if (mode == 3) return "global_v2v";
+    if (mode == 4) return "first_frame_i2v";
+    if (mode == 5) return "text_to_video";
+    // Auto (Smart FX): strictly deterministic across all frames & tiles (based on connections & Guide Mask Source, NEVER per-tile pixel variance!)
+    const int gsrc = getChoice(pGuideSource_);
+    const bool has_guide_clip = (guide1Clip_ && guide1Clip_->isConnected()) || (guide2Clip_ && guide2Clip_->isConnected());
+    if (gsrc == 1 && has_guide_clip) return "masked_region";
+    if (gsrc == 2) return "masked_region";
+    if (gsrc == 0 && has_guide_clip) return "masked_region";
+    return "global_v2v";
+  }
+
+  std::string buildParamSignature(const std::string& resolved_mode) const {
+    std::string prompt;
+    pPrompt_->getValue(prompt);
+    bool dummy = false;
+#if LTXAG_DEV_BUILD
+    dummy = getBool(pUseDummy_);
+#endif
+    std::ostringstream os;
+    os << (dummy ? kDummyVersion : kModelVersion)
+       << "|m=" << resolved_mode
+       << "|p=" << sha256HexStr(prompt).substr(0, 24)
+       << "|ae=" << (getBool(pAutoEnhance_) ? 1 : 0)
+       << "|mg=" << getChoice(pMaskGenMode_)
+       << "|as=" << static_cast<int>(std::llround(getDbl(pAiStrength_) * 1000.0))
+       << "|q=" << getChoice(pQuality_)
+       << "|ws=" << getChoice(pWorkScale_)
+       << "|gs=" << getChoice(pGuideSource_)
+       << "|gc=" << getChoice(pGuideChannel_)
+       << "|ge=" << getInt(pGuideExpand_)
+       << "|gi=" << (getBool(pInvertGuide_) ? 1 : 0)
+       << "|ch=" << getChoice(pChunkSize_)
+       << "|sm=" << getChoice(pSampler_)
+       << "|vp=" << getChoice(pVaePrec_)
+       << "|sd=" << getInt(pSeed_);
+    return sha256HexStr(os.str()).substr(0, 24);
+  }
+
+  FxThumb4Ch buildLiveThumb(
+      const OFX::Image* src,
+      const OFX::Image* g1,
+      const OFX::Image* g2,
+      const OfxRectI& src_rod,
+      const OfxRectI& g1_rod,
+      const OfxRectI& g2_rod,
+      bool uv_g1,
+      bool uv_g2,
+      int g_ch_mode,
+      bool av_g1,
+      bool av_g2,
+      bool av_src,
+      bool include_mask,
+      double rsx,
+      double rsy) const {
+    FxThumb4Ch th;
+    th.data.assign(static_cast<size_t>(kThumbW) * kThumbH * 4ULL, 0.0f);
+    const int rod_w = std::max(1, src_rod.x2 - src_rod.x1);
+    const int rod_h = std::max(1, src_rod.y2 - src_rod.y1);
+    const int gsrc = getChoice(pGuideSource_);
+    const bool has_gclip = (g1 != nullptr || g2 != nullptr);
+
+    // Match ltxfx_worker/cache.py EXACT sample coordinates: (ty * h) // THUMB_H, (tx * w) // THUMB_W!
+    for (int ty = 0; ty < kThumbH; ++ty) {
+      const int ty_px = std::min(rod_h - 1, (ty * rod_h) / kThumbH);
+      const int y_bu = rod_h - 1 - ty_px;
+      const int sy = static_cast<int>(std::floor((src_rod.y1 + y_bu) * rsy));
+      for (int tx = 0; tx < kThumbW; ++tx) {
+        const int tx_px = std::min(rod_w - 1, (tx * rod_w) / kThumbW);
+        const int sx = static_cast<int>(std::floor((src_rod.x1 + tx_px) * rsx));
+        float r, g, b, a;
+        readSrcRgbaPixel(src, sx, sy, r, g, b, a);
+        const size_t o = (static_cast<size_t>(ty) * kThumbW + tx) * 4ULL;
+        th.data[o + 0] = std::log2(1.0f + clamp01Fx(r) * 63.0f) / 6.0f;
+        th.data[o + 1] = std::log2(1.0f + clamp01Fx(g) * 63.0f) / 6.0f;
+        th.data[o + 2] = std::log2(1.0f + clamp01Fx(b) * 63.0f) / 6.0f;
+        if (include_mask) {
+          float mv = 0.0f;
+          if (gsrc == 3) {
+            mv = 1.0f;
+          } else if (gsrc == 1 || (gsrc == 0 && has_gclip)) {
+            float m1 = 0.0f, m2 = 0.0f;
+            if (g1) { int mx, my; mapMaskCoord(sx, sy, src_rod, g1_rod, uv_g1, rsx, rsy, mx, my); m1 = readRawMaskPixel(g1, mx, my, g_ch_mode, av_g1); }
+            if (g2) { int mx, my; mapMaskCoord(sx, sy, src_rod, g2_rod, uv_g2, rsx, rsy, mx, my); m2 = readRawMaskPixel(g2, mx, my, g_ch_mode, av_g2); }
+            mv = std::max(m1, m2);
+          } else if (gsrc == 2 || (gsrc == 0 && av_src)) {
+            mv = a;
+          }
+          th.data[o + 3] = clamp01Fx(mv);
+        }
+      }
+    }
+    th.valid = true;
+    return th;
+  }
+
+  void pollJobStatusOnUiThread() {
+    std::string active_job, cache_dir;
+    pActiveJobId_->getValue(active_job);
+    pCacheDir_->getValue(cache_dir);
+    if (active_job.empty() || cache_dir.empty()) return;
+    FxJobStatus js = readFxJobStatusJson(cache_dir + "/jobs/" + active_job + ".json");
+    if (!js.valid) return;
+    if (!js.status.empty()) pStatus_->setValue(js.status);
+    if (!js.enhanced_prompt.empty()) pEnhancedPrompt_->setValue(js.enhanced_prompt);
+  }
+
+  void onCancelClicked() {
+    std::string active_job, cache_dir;
+    pActiveJobId_->getValue(active_job);
+    pCacheDir_->getValue(cache_dir);
+    if (active_job.empty() || cache_dir.empty()) {
+      pStatus_->setValue("No active LTX-FX job to cancel.");
+      return;
+    }
+    writeCancelMarker(cache_dir + "/jobs/" + active_job + ".cancel");
+    pStatus_->setValue("Cancellation requested; stopping LTX-FX...");
+  }
+
+  void onProcessClicked(double cur_time) {
+    if (!srcClip_ || !srcClip_->isConnected()) {
+      pStatus_->setValue("Connect a Source video clip first.");
+      return;
+    }
+    std::string prompt;
+    pPrompt_->getValue(prompt);
+    bool has_non_ws = false;
+    for (char c : prompt) {
+      if (!std::isspace(static_cast<unsigned char>(c))) { has_non_ws = true; break; }
+    }
+    if (!has_non_ws) {
+      sendMessage(OFX::Message::eMessageError, "", "Enter a short FX prompt first (e.g. 'add glowing blue portal' or 'cyberpunk rainy night').");
+      pStatus_->setValue("Prompt required.");
+      return;
+    }
+
+    std::string model_dir, cache_dir;
+    pModelDir_->getValue(model_dir);
+    pCacheDir_->getValue(cache_dir);
+    if (model_dir.empty()) model_dir = defaultFxModelDir();
+    if (cache_dir.empty()) cache_dir = defaultFxCacheDir();
+    saveFxUserConfig(model_dir, cache_dir);
+
+    bool use_dummy = false;
+    std::string py_override;
+#if LTXAG_DEV_BUILD
+    use_dummy = getBool(pUseDummy_);
+    pPython_->getValue(py_override);
+#endif
+    if (!use_dummy) {
+      std::string miss;
+      if (!fxModelsReady(model_dir, &miss)) {
+        sendMessage(OFX::Message::eMessageError, "", "LTX-2.5 models incomplete: " + miss);
+        pStatus_->setValue(miss);
+        return;
+      }
+    }
+
+    // Compute safe comp frame range (intersects timeline/dst bounds & trims exclusive Resolve end frame!)
+    int clip_start = 0, clip_end = 0;
+    computeCompFrameRange(cur_time, clip_start, clip_end);
+
+    int first_f = clip_start;
+    int last_f = clip_end;
+    if (getBool(pCustomRange_)) {
+      first_f = std::max(clip_start, std::min(clip_end, getInt(pFirstFrame_)));
+      last_f = std::max(first_f, std::min(clip_end, getInt(pLastFrame_)));
+    }
+    const int n_frames = last_f - first_f + 1;
+
+    OfxRectD src_rod_d{};
+    if (!safeGetSourceRod(static_cast<double>(first_f), src_rod_d, cur_time)) {
+      pStatus_->setValue("Failed to query Source region of definition.");
+      return;
+    }
+    const OfxRectI src_rod = rectDToI(src_rod_d);
+    const int W = src_rod.x2 - src_rod.x1;
+    const int H = src_rod.y2 - src_rod.y1;
+    if (W <= 0 || H <= 0) {
+      pStatus_->setValue("Source clip has invalid dimensions.");
+      return;
+    }
+
+    const std::string resolved_mode = resolveEffectiveFxMode();
+    const bool need_mask_ch = (resolved_mode == "masked_region" || resolved_mode == "background_replace");
+    const int channels = need_mask_ch ? 4 : 3;
+
+    const std::string node_id = [&]() {
+      std::string s;
+      pNodeId_->getValue(s);
+      if (s.empty()) { s = randomHexId24(); pNodeId_->setValue(s); }
+      return s;
+    }();
+    const std::string job_id = randomHexId24();
+    const std::string param_sig = buildParamSignature(resolved_mode);
+
+    const uint64_t staged_bytes = static_cast<uint64_t>(n_frames) * W * H * channels * 2ULL;
+    const std::string staging_dir = chooseFxStagingDir(cache_dir, staged_bytes);
+    const std::string in_bin = staging_dir + "/ltxfx_job_" + job_id + "_in.bin";
+
+    LtxfStreamWriter writer;
+    std::string err;
+    if (!writer.open(in_bin, W, H, n_frames, channels, &err)) {
+      sendMessage(OFX::Message::eMessageError, "", "LTX-FX staging failed: " + err);
+      pStatus_->setValue("Staging error: " + err);
+      return;
+    }
+
+    const int gsrc = getChoice(pGuideSource_);
+    const int g_ch_mode = getChoice(pGuideChannel_);
+    const bool g1_conn = (guide1Clip_ && guide1Clip_->isConnected());
+    const bool g2_conn = (guide2Clip_ && guide2Clip_->isConnected());
+
+    auto getMaskRange = [](OFX::Clip* c, bool& ok) -> OfxRangeD {
+      ok = false;
+      if (!c || !c->isConnected()) return {0.0, 0.0};
+      try {
+        OfxRangeD r = c->getFrameRange();
+        ok = (r.max >= r.min);
+        return r;
+      } catch (...) {
+        return {0.0, 0.0};
+      }
+    };
+    bool g1_has_range = false, g2_has_range = false;
+    const OfxRangeD g1_range = getMaskRange(guide1Clip_, g1_has_range);
+    const OfxRangeD g2_range = getMaskRange(guide2Clip_, g2_has_range);
+
+    std::vector<float> frame_buf(static_cast<size_t>(W) * H * channels, 0.0f);
+    for (int i = 0; i < n_frames; ++i) {
+      const int f = first_f + i;
+      std::unique_ptr<OFX::Image> s_img;
+      try {
+        s_img.reset(srcClip_->fetchImage(static_cast<double>(f)));
+      } catch (...) {}
+      if (!s_img) {
+        writer.close();
+        ::unlink(in_bin.c_str());
+        std::string msg = "Host failed to deliver Source frame " + std::to_string(f);
+        sendMessage(OFX::Message::eMessageError, "", msg);
+        pStatus_->setValue(msg);
+        return;
+      }
+
+      // Fetch optional GuideMask / GuideMask2 with non-aborting still-frame, out-of-range, & GlobalMaskCaptureCache fallback!
+      auto fetchMaskOrCache = [&](OFX::Clip* c, bool conn, int slot, const OfxRangeD& r, bool has_r,
+                                  std::unique_ptr<OFX::Image>& img_out, CapturedMaskFrame& cap_out,
+                                  bool& use_cap, double& out_fetch_t) {
+        use_cap = false;
+        out_fetch_t = static_cast<double>(f);
+        if (!need_mask_ch || !conn || gsrc == 2 || gsrc == 3) return;
+        double fetch_t = static_cast<double>(f);
+        if (has_r) {
+          if (std::abs(r.max - r.min) < 0.5) {
+            fetch_t = r.min;  // Single-frame still matte!
+          } else if (f < static_cast<int>(std::llround(r.min)) || f > static_cast<int>(std::llround(r.max))) {
+            return;  // Out-of-range -> 0.0f on this frame!
+          }
+        }
+        out_fetch_t = fetch_t;
+        try {
+          img_out.reset(c->fetchImage(fetch_t));
+        } catch (...) {}
+        if (!img_out) {
+          if (GlobalMaskCaptureCache::instance().get(node_id, slot, f, cap_out) &&
+              cap_out.width == W && cap_out.height == H) {
+            use_cap = true;
+          }
+        }
+      };
+
+      std::unique_ptr<OFX::Image> m1_img, m2_img;
+      CapturedMaskFrame cap1, cap2;
+      bool use_cap1 = false, use_cap2 = false;
+      double ft1 = static_cast<double>(f), ft2 = static_cast<double>(f);
+      fetchMaskOrCache(guide1Clip_, g1_conn, 0, g1_range, g1_has_range, m1_img, cap1, use_cap1, ft1);
+      fetchMaskOrCache(guide2Clip_, g2_conn, 1, g2_range, g2_has_range, m2_img, cap2, use_cap2, ft2);
+
+      OfxRectI m1_rod = src_rod, m2_rod = src_rod;
+      if (m1_img) {
+        try {
+          OfxRectD r = guide1Clip_->getRegionOfDefinition(ft1);
+          m1_rod = (r.x2 > r.x1 && r.y2 > r.y1) ? rectDToI(r) : m1_img->getBounds();
+        } catch (...) { m1_rod = m1_img->getBounds(); }
+      }
+      if (m2_img) {
+        try {
+          OfxRectD r = guide2Clip_->getRegionOfDefinition(ft2);
+          m2_rod = (r.x2 > r.x1 && r.y2 > r.y1) ? rectDToI(r) : m2_img->getBounds();
+        } catch (...) { m2_rod = m2_img->getBounds(); }
+      }
+      const bool uv1 = m1_img && shouldUseUvRemap(src_rod, m1_rod);
+      const bool uv2 = m2_img && shouldUseUvRemap(src_rod, m2_rod);
+      const bool av1 = detectImageAlphaVaries(m1_img.get());
+      const bool av2 = detectImageAlphaVaries(m2_img.get());
+
+      // Pack top-down rows (OFX is bottom-up!)
+      for (int y_td = 0; y_td < H; ++y_td) {
+        const int y_bu = H - 1 - y_td;
+        const int sy = src_rod.y1 + y_bu;
+        for (int x = 0; x < W; ++x) {
+          const int sx = src_rod.x1 + x;
+          float r, g, b, a;
+          readSrcRgbaPixel(s_img.get(), sx, sy, r, g, b, a);
+          const size_t o = (static_cast<size_t>(y_td) * W + x) * channels;
+          frame_buf[o + 0] = clamp01Fx(r);
+          frame_buf[o + 1] = clamp01Fx(g);
+          frame_buf[o + 2] = clamp01Fx(b);
+          if (channels == 4) {
+            float mv = 0.0f;
+            if (gsrc == 3) {
+              mv = 1.0f;
+            } else if (gsrc == 2 || (gsrc == 0 && !g1_conn && !g2_conn)) {
+              mv = a;
+            } else {
+              float v1 = 0.0f, v2 = 0.0f;
+              if (m1_img) { int mx, my; mapMaskCoord(sx, sy, src_rod, m1_rod, uv1, 1.0, 1.0, mx, my); v1 = readRawMaskPixel(m1_img.get(), mx, my, g_ch_mode, av1); }
+              else if (use_cap1) v1 = cap1.data[static_cast<size_t>(y_bu) * W + x];
+              if (m2_img) { int mx, my; mapMaskCoord(sx, sy, src_rod, m2_rod, uv2, 1.0, 1.0, mx, my); v2 = readRawMaskPixel(m2_img.get(), mx, my, g_ch_mode, av2); }
+              else if (use_cap2) v2 = cap2.data[static_cast<size_t>(y_bu) * W + x];
+              mv = std::max(v1, v2);
+            }
+            frame_buf[o + 3] = clamp01Fx(mv);
+          }
+        }
+      }
+      if (!writer.writeFrameFloat32(frame_buf.data(), &err)) {
+        writer.close();
+        ::unlink(in_bin.c_str());
+        sendMessage(OFX::Message::eMessageError, "", "LTX-FX staging write failed: " + err);
+        pStatus_->setValue("Staging write failed.");
+        return;
+      }
+    }
+    writer.close();
+
+    // Write job config JSON atomically (0600, O_CREAT | O_EXCL | O_NOFOLLOW)
+    ::mkdir(cache_dir.c_str(), 0700);
+    ::mkdir((cache_dir + "/jobs").c_str(), 0700);
+    const std::string cfg_path = cache_dir + "/jobs/cfg_" + job_id + ".json";
+    const std::string contents = bundleRootDir();
+    const std::string worker_py = contents + "/Resources/worker/fx_job.py";
+    const std::string engine_bin = contents + "/MacOS/ltxfx_engine";
+    const std::string sock_path = resolveSocketPath(cache_dir);
+    double fps = 24.0;
+    try { fps = srcClip_->getFrameRate(); if (!(fps > 0.0 && fps <= 240.0)) fps = 24.0; } catch (...) {}
+
+    const int q_idx = std::max(0, std::min(2, getChoice(pQuality_)));
+    const int ws_idx = std::max(0, std::min(2, getChoice(pWorkScale_)));
+    const int ch_idx = std::max(0, std::min(3, getChoice(pChunkSize_)));
+    const int sm_idx = std::max(0, std::min(3, getChoice(pSampler_)));
+    const int vp_idx = std::max(0, std::min(1, getChoice(pVaePrec_)));
+
+    std::ostringstream js;
+    js.imbue(std::locale::classic());
+    const double ai_str = std::isfinite(getDbl(pAiStrength_)) ? getDbl(pAiStrength_) : 0.70;
+    const double cap_gb = std::isfinite(getDbl(pCacheCap_)) ? getDbl(pCacheCap_) : 100.0;
+    js << "{"
+       << "\"node_id\":\"" << node_id << "\","
+       << "\"job_id\":\"" << job_id << "\","
+       << "\"cache_root\":\"" << jsonEscapeStr(cache_dir) << "\","
+       << "\"model_dir\":\"" << jsonEscapeStr(model_dir) << "\","
+       << "\"staging_dir\":\"" << jsonEscapeStr(staging_dir) << "\","
+       << "\"input_bin\":\"" << jsonEscapeStr(in_bin) << "\","
+       << "\"sock_path\":\"" << jsonEscapeStr(sock_path) << "\","
+       << "\"engine_bin\":\"" << jsonEscapeStr(engine_bin) << "\","
+       << "\"host_pid\":" << ::getpid() << ","
+       << "\"use_dummy\":" << (use_dummy ? "true" : "false") << ","
+       << "\"fx_mode\":\"" << resolved_mode << "\","
+       << "\"prompt\":\"" << jsonEscapeStr(prompt) << "\","
+       << "\"auto_enhance\":" << (getBool(pAutoEnhance_) ? "true" : "false") << ","
+       << "\"full_synth_in_mask\":" << (getChoice(pMaskGenMode_) == 0 ? "true" : "false") << ","
+       << "\"edit_strength\":" << ai_str << ","
+       << "\"guide_expand_px\":" << getInt(pGuideExpand_) << ","
+       << "\"invert_guide_mask\":" << (getBool(pInvertGuide_) ? "true" : "false") << ","
+       << "\"first_frame\":" << first_f << ","
+       << "\"fps\":" << (std::isfinite(fps) ? fps : 24.0) << ","
+       << "\"quality\":\"" << kQualityKeys[q_idx] << "\","
+       << "\"working_scale\":\"" << kScaleKeys[ws_idx] << "\","
+       << "\"vae_precision\":\"" << kVaePrecKeys[vp_idx] << "\","
+       << "\"sampler\":\"" << kSamplerKeys[sm_idx] << "\","
+       << "\"seed\":" << getInt(pSeed_) << ","
+       << "\"chunk_frames\":" << kChunkValues[ch_idx] << ","
+       << "\"unload_after\":" << (getBool(pUnload_) ? "true" : "false") << ","
+       << "\"cache_limit_gb\":" << cap_gb << ","
+       << "\"param_signature\":\"" << param_sig << "\""
+       << "}\n";
+
+    {
+      int fd = ::open(cfg_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+      const std::string body = js.str();
+      if (fd < 0 || !writeExactFd(fd, body.data(), body.size())) {
+        if (fd >= 0) ::close(fd);
+        ::unlink(in_bin.c_str());
+        pStatus_->setValue("Failed to write job config.");
+        return;
+      }
+      ::close(fd);
+    }
+
+    const std::string py_exe = resolvePythonExe(model_dir, py_override);
+    std::string launch_err;
+    if (!ltxag::launchDetached({py_exe, "-I", "-B", worker_py, cfg_path}, ltxag::cleanEnvironment(), launch_err)) {
+      ::unlink(in_bin.c_str());
+      ::unlink(cfg_path.c_str());
+      sendMessage(OFX::Message::eMessageError, "", "Failed to start LTX-FX worker: " + launch_err);
+      pStatus_->setValue("Launch error: " + launch_err);
+      return;
+    }
+
+    pActiveJobId_->setValue(job_id);
+    pStatus_->setValue("Started LTX-FX (" + std::to_string(n_frames) + "f, " + resolved_mode +
+                       "). Click Refresh Viewer to check progress.");
+    pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
+  }
+
+  bool inChangedParam_ = false;
+
+  OFX::Clip* dstClip_ = nullptr;
+  OFX::Clip* srcClip_ = nullptr;
+  OFX::Clip* guide1Clip_ = nullptr;
+  OFX::Clip* guide2Clip_ = nullptr;
+  OFX::Clip* alphaClip_ = nullptr;
+
+  OFX::StringParam* pPrompt_ = nullptr;
+  OFX::BooleanParam* pAutoEnhance_ = nullptr;
+  OFX::StringParam* pEnhancedPrompt_ = nullptr;
+  OFX::ChoiceParam* pFxMode_ = nullptr;
+  OFX::ChoiceParam* pMaskGenMode_ = nullptr;
+  OFX::DoubleParam* pAiStrength_ = nullptr;
+  OFX::ChoiceParam* pQuality_ = nullptr;
+  OFX::ChoiceParam* pWorkScale_ = nullptr;
+  OFX::StringParam* pStatus_ = nullptr;
+  OFX::BooleanParam* pShowBadge_ = nullptr;
+
+  OFX::ChoiceParam* pGuideSource_ = nullptr;
+  OFX::ChoiceParam* pGuideChannel_ = nullptr;
+  OFX::IntParam* pGuideExpand_ = nullptr;
+  OFX::BooleanParam* pInvertGuide_ = nullptr;
+
+  OFX::ChoiceParam* pAlphaSource_ = nullptr;
+  OFX::ChoiceParam* pAlphaChannel_ = nullptr;
+  OFX::ChoiceParam* pOutputMode_ = nullptr;
+  OFX::DoubleParam* pCompositeMix_ = nullptr;
+  OFX::IntParam* pAlphaExpand_ = nullptr;
+  OFX::IntParam* pAlphaFeather_ = nullptr;
+  OFX::BooleanParam* pInvertAlpha_ = nullptr;
+  OFX::DoubleParam* pEdgeColorMatch_ = nullptr;
+  OFX::ChoiceParam* pViewMode_ = nullptr;
+  OFX::DoubleParam* pWipePos_ = nullptr;
+
+  OFX::BooleanParam* pCustomRange_ = nullptr;
+  OFX::IntParam* pFirstFrame_ = nullptr;
+  OFX::IntParam* pLastFrame_ = nullptr;
+  OFX::ChoiceParam* pChunkSize_ = nullptr;
+  OFX::ChoiceParam* pSampler_ = nullptr;
+  OFX::ChoiceParam* pVaePrec_ = nullptr;
+  OFX::IntParam* pSeed_ = nullptr;
+  OFX::BooleanParam* pUnload_ = nullptr;
+  OFX::StringParam* pModelDir_ = nullptr;
+  OFX::StringParam* pCacheDir_ = nullptr;
+  OFX::DoubleParam* pCacheCap_ = nullptr;
+#if LTXAG_DEV_BUILD
+  OFX::BooleanParam* pUseDummy_ = nullptr;
+  OFX::StringParam* pPython_ = nullptr;
+#endif
+  OFX::StringParam* pNodeId_ = nullptr;
+  OFX::StringParam* pActiveJobId_ = nullptr;
+  OFX::IntParam* pRefreshTick_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// OpenFX Plugin Factory
+// ---------------------------------------------------------------------------
+class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
+ public:
+  LtxFxPluginFactory()
+      : OFX::PluginFactoryHelper<LtxFxPluginFactory>(kPluginId, LTXFX_VERSION_MAJOR, LTXFX_VERSION_MINOR) {}
+
+  void describe(OFX::ImageEffectDescriptor& desc) override {
+    desc.setLabel(kPluginLabel);
+    desc.setPluginGrouping(kPluginGroup);
+    desc.setPluginDescription(
+        "Native LTX-2.5 22B Video-to-Video AI VFX node with GuideMask(s), real-time AlphaMask multiply/composite, "
+        "and automatic cinematic prompt enhancement.");
+    // Dual context: eContextGeneral (full multi-pin support in Fusion & Resolve Color) + eContextFilter (Resolve Edit)
+    desc.addSupportedContext(OFX::eContextGeneral);
+    desc.addSupportedContext(OFX::eContextFilter);
+    desc.addSupportedBitDepth(OFX::eBitDepthFloat);
+    desc.addSupportedBitDepth(OFX::eBitDepthUShort);
+    desc.addSupportedBitDepth(OFX::eBitDepthUByte);
+    desc.setSupportsTiles(true);
+    desc.setSupportsMultiResolution(true);
+    desc.setSupportsMultipleClipPARs(true);
+    desc.setTemporalClipAccess(true);
+    desc.setRenderThreadSafety(OFX::eRenderFullySafe);
+    desc.setSingleInstance(false);
+  }
+
+  void describeInContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum ctx) override {
+    OFX::ClipDescriptor* src = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
+    src->addSupportedComponent(OFX::ePixelComponentRGBA);
+    src->addSupportedComponent(OFX::ePixelComponentRGB);
+    src->setTemporalClipAccess(true);
+    src->setSupportsTiles(true);
+
+    if (ctx == OFX::eContextGeneral) {
+      auto defOptionalMask = [&](const char* name) {
+        OFX::ClipDescriptor* c = desc.defineClip(name);
+        c->addSupportedComponent(OFX::ePixelComponentAlpha);
+        c->addSupportedComponent(OFX::ePixelComponentRGBA);
+        c->addSupportedComponent(OFX::ePixelComponentRGB);
+        c->setOptional(true);
+        c->setIsMask(false);  // Independent pins supporting BOTH RGB mattes & Alpha mattes!
+        c->setTemporalClipAccess(true);
+        c->setSupportsTiles(true);
+      };
+      defOptionalMask(kClipGuideMask);
+      defOptionalMask(kClipGuideMask2);
+      defOptionalMask(kClipAlphaMask);
+    }
+
+    OFX::ClipDescriptor* dst = desc.defineClip(kOfxImageEffectOutputClipName);
+    dst->addSupportedComponent(OFX::ePixelComponentRGBA);
+    dst->addSupportedComponent(OFX::ePixelComponentRGB);
+    dst->setSupportsTiles(true);
+
+    OFX::PageParamDescriptor* page = desc.definePageParam("Controls");
+
+    // --- Group 1: FX Prompt & Generation (Process-Time) ---
+    OFX::GroupParamDescriptor* g1 = desc.defineGroupParam("fxGenGroup");
+    g1->setLabel("FX Prompt & Generation (Process-Time)");
+    g1->setOpen(true);
+
+    auto addChoice = [&](const char* id, const char* lbl, const char* const* items, int count, int def_v, OFX::GroupParamDescriptor* grp) {
+      OFX::ChoiceParamDescriptor* p = desc.defineChoiceParam(id);
+      p->setLabel(lbl);
+      for (int i = 0; i < count; ++i) p->appendOption(items[i]);
+      p->setDefault(def_v);
+      p->setAnimates(false);
+      p->setParent(*grp);
+      page->addChild(*p);
+      return p;
+    };
+
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPPrompt);
+      p->setLabel("Prompt");
+      p->setHint("Short description of the VFX change or scene (e.g. 'add glowing blue portal' or 'cyberpunk rainy night').");
+      p->setStringType(OFX::eStringTypeMultiLine);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPAutoEnhance);
+      p->setLabel("Auto-Enhance Prompt");
+      p->setHint("Automatically converts short prompts into rich LTX-2.5 cinematic prose.");
+      p->setDefault(true);
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPEnhancedPrompt);
+      p->setLabel("Enhanced Prompt (Auto)");
+      p->setStringType(OFX::eStringTypeMultiLine);
+      p->setDefault("");
+      p->setEnabled(false);
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+
+    addChoice(kPFxMode, "FX Mode", kFxModeNames, 6, 0, g1);
+    addChoice(kPMaskGenMode, "Mask Generation Mode", kMaskGenModeNames, 2, 0, g1);
+    {
+      OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPAiStrength);
+      p->setLabel("AI Denoise Strength");
+      p->setRange(0.05, 1.0);
+      p->setDisplayRange(0.05, 1.0);
+      p->setDefault(0.70);
+      p->setAnimates(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+    addChoice(kPQuality, "Speed / Quality", kQualityNames, 3, 0, g1);
+    addChoice(kPWorkScale, "Working Scale", kScaleNames, 3, 0, g1);
+
+    auto addBtn = [&](const char* id, const char* lbl, OFX::GroupParamDescriptor* grp) {
+      OFX::PushButtonParamDescriptor* p = desc.definePushButtonParam(id);
+      p->setLabel(lbl);
+      p->setParent(*grp);
+      page->addChild(*p);
+    };
+    addBtn(kPProcess, "Process LTX-FX", g1);
+    addBtn(kPCancel, "Cancel Processing", g1);
+    addBtn(kPRefresh, "Refresh Viewer", g1);
+
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPStatus);
+      p->setLabel("Status");
+      p->setDefault("Ready. Enter a short prompt and click Process LTX-FX.");
+      p->setEnabled(false);
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPShowBadge);
+      p->setLabel("Show Status Badge");
+      p->setDefault(true);
+      p->setAnimates(false);
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+
+    // --- Group 2: Guide Mask Conditioning (Process-Time) ---
+    OFX::GroupParamDescriptor* g2 = desc.defineGroupParam("fxGuideGroup");
+    g2->setLabel("Guide Mask Conditioning (Process-Time)");
+    g2->setOpen(false);
+    addChoice(kPGuideSource, "Guide Mask Source", kGuideSourceNames, 4, 0, g2);
+    addChoice(kPGuideChannel, "Guide Mask Channel", kMaskChannelNames, 3, 0, g2);
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPGuideExpand);
+      p->setLabel("Guide Mask Expand (px)");
+      p->setRange(-32, 64);
+      p->setDisplayRange(-32, 64);
+      p->setDefault(12);
+      p->setAnimates(false);
+      p->setParent(*g2);
+      page->addChild(*p);
+    }
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPInvertGuide);
+      p->setLabel("Invert Guide Mask");
+      p->setDefault(false);
+      p->setAnimates(false);
+      p->setParent(*g2);
+      page->addChild(*p);
+    }
+
+    // --- Group 3: Alpha Mask & Real-Time Compositing (60fps) ---
+    OFX::GroupParamDescriptor* g3 = desc.defineGroupParam("fxCompGroup");
+    g3->setLabel("Alpha Mask & Compositing (Real-Time 60fps)");
+    g3->setOpen(true);
+    addChoice(kPAlphaSource, "Alpha Mask Source", kAlphaSourceNames, 5, 0, g3);
+    addChoice(kPAlphaChannel, "Alpha Mask Channel", kMaskChannelNames, 3, 0, g3);
+    addChoice(kPOutputMode, "Output Mode", kOutputModeNames, 4, 0, g3);
+    {
+      OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPCompositeMix);
+      p->setLabel("Composite Mix");
+      p->setRange(0.0, 1.0);
+      p->setDisplayRange(0.0, 1.0);
+      p->setDefault(1.0);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPAlphaExpand);
+      p->setLabel("Alpha Mask Expand (px)");
+      p->setRange(-64, 64);
+      p->setDisplayRange(-64, 64);
+      p->setDefault(0);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPAlphaFeather);
+      p->setLabel("Alpha Mask Feather (px)");
+      p->setRange(0, 64);
+      p->setDisplayRange(0, 64);
+      p->setDefault(8);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPInvertAlpha);
+      p->setLabel("Invert Alpha Mask");
+      p->setDefault(false);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+    {
+      OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPEdgeColorMatch);
+      p->setLabel("Edge Color Match");
+      p->setRange(0.0, 1.0);
+      p->setDisplayRange(0.0, 1.0);
+      p->setDefault(0.0);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+    addChoice(kPViewMode, "View Mode", kViewModeNames, 5, 0, g3);
+    {
+      OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPWipePos);
+      p->setLabel("Split Wipe Position");
+      p->setRange(0.0, 1.0);
+      p->setDisplayRange(0.0, 1.0);
+      p->setDefault(0.5);
+      p->setParent(*g3);
+      page->addChild(*p);
+    }
+
+    // --- Group 4: Range, Engine & Cache ---
+    OFX::GroupParamDescriptor* g4 = desc.defineGroupParam("fxAdvGroup");
+    g4->setLabel("Range, Engine & Cache");
+    g4->setOpen(false);
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPCustomRange);
+      p->setLabel("Custom Frame Range");
+      p->setDefault(false);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPFirstFrame);
+      p->setLabel("First Frame");
+      p->setRange(-1000000, 1000000);
+      p->setDisplayRange(0, 1000);
+      p->setDefault(0);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPLastFrame);
+      p->setLabel("Last Frame");
+      p->setRange(-1000000, 1000000);
+      p->setDisplayRange(0, 1000);
+      p->setDefault(0);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    addChoice(kPChunkSize, "Chunk Size", kChunkNames, 4, 0, g4);
+    addChoice(kPSampler, "Sampler", kSamplerNames, 4, 0, g4);
+    addChoice(kPVaePrec, "VAE Precision", kVaePrecNames, 2, 0, g4);
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPSeed);
+      p->setLabel("Seed");
+      p->setRange(0, 2147483647);
+      p->setDisplayRange(0, 10000);
+      p->setDefault(42);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPUnload);
+      p->setLabel("Unload GPU Memory After Run");
+      p->setDefault(true);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPModelDir);
+      p->setLabel("Model Folder");
+      p->setStringType(OFX::eStringTypeDirectoryPath);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPCacheDir);
+      p->setLabel("Cache Folder");
+      p->setStringType(OFX::eStringTypeDirectoryPath);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::DoubleParamDescriptor* p = desc.defineDoubleParam(kPCacheCap);
+      p->setLabel("Cache Cap (GB)");
+      p->setRange(5.0, 2000.0);
+      p->setDisplayRange(10.0, 500.0);
+      p->setDefault(100.0);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    addBtn(kPPurgeNode, "Purge Frame Cache", g4);
+    addBtn(kPPurgeAll, "Purge All LTX-FX Cache", g4);
+
+#if LTXAG_DEV_BUILD
+    {
+      OFX::BooleanParamDescriptor* p = desc.defineBooleanParam(kPUseDummy);
+      p->setLabel("Use Dummy Worker (Dev Test)");
+      p->setDefault(false);
+      p->setAnimates(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+    {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPPython);
+      p->setLabel("Python Override (Dev Test)");
+      p->setStringType(OFX::eStringTypeFilePath);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+      p->setParent(*g4);
+      page->addChild(*p);
+    }
+#endif
+
+    // Hidden state parameters
+    auto addHiddenStr = [&](const char* id) {
+      OFX::StringParamDescriptor* p = desc.defineStringParam(id);
+      p->setIsSecret(true);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setEvaluateOnChange(false);
+    };
+    addHiddenStr(kPNodeId);
+    addHiddenStr(kPActiveJobId);
+    {
+      OFX::IntParamDescriptor* p = desc.defineIntParam(kPRefreshTick);
+      p->setIsSecret(true);
+      p->setDefault(0);
+      p->setAnimates(false);
+    }
+  }
+
+  OFX::ImageEffect* createInstance(OfxImageEffectHandle handle, OFX::ContextEnum) override {
+    return new LtxFxPlugin(handle);
+  }
+};
+
+}  // namespace
+
+namespace OFX {
+namespace Plugin {
+void getPluginIDs(OFX::PluginFactoryArray& ids) {
+  static LtxFxPluginFactory factory;
+  ids.push_back(&factory);
+}
+}  // namespace Plugin
+}  // namespace OFX

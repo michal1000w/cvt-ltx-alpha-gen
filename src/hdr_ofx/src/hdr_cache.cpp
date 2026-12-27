@@ -1,5 +1,7 @@
 #include "hdr_cache.h"
 
+#include <cerrno>
+
 #include "hdr_color_cpu.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -81,22 +83,34 @@ std::string defaultCacheRoot() {
 }
 
 bool readExactFd(int fd, void* dst, size_t n) {
+  constexpr size_t kMaxIoChunk = 64ULL * 1024ULL * 1024ULL;
   uint8_t* p = static_cast<uint8_t*>(dst);
   size_t got = 0;
   while (got < n) {
-    ssize_t r = ::read(fd, p + got, n - got);
-    if (r <= 0) return false;
+    size_t chunk = std::min(n - got, kMaxIoChunk);
+    ssize_t r = ::read(fd, p + got, chunk);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (r == 0) return false;
     got += static_cast<size_t>(r);
   }
   return true;
 }
 
 bool writeExactFd(int fd, const void* src, size_t n) {
+  constexpr size_t kMaxIoChunk = 64ULL * 1024ULL * 1024ULL;
   const uint8_t* p = static_cast<const uint8_t*>(src);
   size_t put = 0;
   while (put < n) {
-    ssize_t w = ::write(fd, p + put, n - put);
-    if (w <= 0) return false;
+    size_t chunk = std::min(n - put, kMaxIoChunk);
+    ssize_t w = ::write(fd, p + put, chunk);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (w == 0) return false;
     put += static_cast<size_t>(w);
   }
   return true;

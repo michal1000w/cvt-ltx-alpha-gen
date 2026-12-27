@@ -752,16 +752,28 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
   }
 
   void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName) override {
-    if (paramName == kPCreditPort) {
+    if (inChangedParam_) return;
+    struct Guard {
+      bool& f;
+      explicit Guard(bool& b) : f(b) { f = true; }
+      ~Guard() { f = false; }
+    } guard(inChangedParam_);
+
+    if (paramName == kPCreditPort && args.reason == OFX::eChangeUserEdit) {
       pNodeId_->setValue(randomHexId());
       pProcessedState_->setValue("");
+      {
+        std::lock_guard<std::mutex> lk(ramCacheMu_);
+        ramCache_[0] = {};
+        ramCache_[1] = {};
+      }
       pStatus_->setValue("Reset complete. Ready to Process.");
       int t = 0;
       pRefreshTick_->getValue(t);
       pRefreshTick_->setValue(t + 1);
       return;
     }
-    if (paramName == kPProcess) {
+    if (paramName == kPProcess && args.reason == OFX::eChangeUserEdit) {
       try {
         onProcessClicked(args.time);
       } catch (const std::exception& e) {
@@ -769,14 +781,19 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       } catch (...) {
         pStatus_->setValue("Process error: unexpected host exception.");
       }
-    } else if (paramName == kPRefresh) {
+    } else if (paramName == kPRefresh && args.reason == OFX::eChangeUserEdit) {
       refreshJobStatus();
+      {
+        std::lock_guard<std::mutex> lk(ramCacheMu_);
+        ramCache_[0] = {};
+        ramCache_[1] = {};
+      }
       int t = 0;
       pRefreshTick_->getValue(t);
       pRefreshTick_->setValue(t + 1);
-    } else if (paramName == kPPurgeNode) {
+    } else if (paramName == kPPurgeNode && args.reason == OFX::eChangeUserEdit) {
       onPurgeNode();
-    } else if (paramName == kPPurgeAll) {
+    } else if (paramName == kPPurgeAll && args.reason == OFX::eChangeUserEdit) {
       std::string cacheRoot;
       pCacheDir_->getValue(cacheRoot);
       if (cacheRoot.empty()) cacheRoot = hdrCacheSettings(loadHdrUserConfig()).root;
@@ -789,8 +806,17 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       char msg[128];
       std::snprintf(msg, sizeof(msg), "Purged all HDR cache (freed %.2f GB).", static_cast<double>(freed) / 1e9);
       pStatus_->setValue(msg);
-    } else if (paramName == kPSaveOutput) {
-      onSaveOutputClicked(args.time);
+      int t = 0;
+      pRefreshTick_->getValue(t);
+      pRefreshTick_->setValue(t + 1);
+    } else if (paramName == kPSaveOutput && args.reason == OFX::eChangeUserEdit) {
+      try {
+        onSaveOutputClicked(args.time);
+      } catch (const std::exception& e) {
+        pStatus_->setValue(std::string("Save EXR error: ") + e.what());
+      } catch (...) {
+        pStatus_->setValue("Save EXR error: unexpected host exception.");
+      }
     } else if ((paramName == kPModelDir || paramName == kPCacheDir || paramName == kPCacheLimit) &&
                args.reason == OFX::eChangeUserEdit) {
       persistUserConfig();
@@ -1038,6 +1064,9 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       ramCache_[1] = {};
     }
     pStatus_->setValue("Purged " + std::to_string(n) + " cached HDR frame(s) for this node.");
+    int t = 0;
+    pRefreshTick_->getValue(t);
+    pRefreshTick_->setValue(t + 1);
   }
 
   void onProcessClicked(double currentTime) {
@@ -1065,9 +1094,19 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       int d = 0, t = 0;
       if (readJobStatusJson(cacheRoot + "/jobs/" + prevJob + ".json", prevSt, prevMsg, d, t) &&
           prevSt == "running") {
-        // Also check if any key for frame 0 is still actively pending with a live PID
-        std::string k0 = hdrFrameKey(nodeId, static_cast<int>(std::llround(currentTime)), buildParamSignature(), 0);
-        if (isHdrPending(cacheRoot, k0)) {
+        int probeFirst = static_cast<int>(std::llround(currentTime));
+        int probeLast = probeFirst;
+        compRange(probeFirst, probeLast);
+        const std::string curSig = buildParamSignature();
+        bool anyPending = false;
+        for (int slot = 0; slot < kHdrThumbSlots; ++slot) {
+          if (isHdrPending(cacheRoot, hdrFrameKey(nodeId, probeFirst, curSig, slot)) ||
+              isHdrPending(cacheRoot, hdrFrameKey(nodeId, static_cast<int>(std::llround(currentTime)), curSig, slot))) {
+            anyPending = true;
+            break;
+          }
+        }
+        if (anyPending) {
           pStatus_->setValue("A job is already running for this node (" + std::to_string(d) + "/" +
                              std::to_string(t) + " frames). Wait or cancel it first.");
           return;
@@ -1184,12 +1223,21 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
 
     std::vector<std::string> frameKeys;
     frameKeys.reserve(totalFrames);
+    std::vector<std::pair<std::string, std::vector<float>>> pendingThumbs;
+    pendingThumbs.reserve(totalFrames);
     std::vector<float> frameRgb(static_cast<size_t>(W) * H * 3);
 
     for (int i = 0; i < totalFrames; ++i) {
       const int f = first + i;
-      std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(f));
+      std::unique_ptr<OFX::Image> img;
+      try {
+        img.reset(srcClip_->fetchImage(f));
+      } catch (...) {
+        img.reset();
+      }
       if (!img || img->getPixelDepth() != OFX::eBitDepthFloat) {
+        std::string dummyErr;
+        writer.close(dummyErr);
         std::remove(inputBin.c_str());
         pStatus_->setValue("Host failed to deliver float32 source frame " + std::to_string(f));
         return;
@@ -1208,6 +1256,8 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
         }
       }
       if (!writer.writeFrame(frameRgb.data(), static_cast<uint32_t>(W), static_cast<uint32_t>(H), werr)) {
+        std::string dummyErr;
+        writer.close(dummyErr);
         std::remove(inputBin.c_str());
         pStatus_->setValue(werr);
         return;
@@ -1232,7 +1282,7 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
         }
       }
       std::string key = hdrFrameKey(nodeId, f, sig, chosenSlot);
-      writeHdrThumb(cacheRoot, key, thumb);
+      pendingThumbs.emplace_back(key, std::move(thumb));
       frameKeys.push_back(key);
     }
     if (!writer.close(werr)) {
@@ -1346,6 +1396,14 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       return;
     }
 
+    for (const auto& kv : pendingThumbs) {
+      writeHdrThumb(cacheRoot, kv.first, kv.second);
+    }
+    {
+      std::lock_guard<std::mutex> lk(ramCacheMu_);
+      ramCache_[0] = {};
+      ramCache_[1] = {};
+    }
     pProcessedState_->setValue(jobId);
     char sbuf[256];
     std::snprintf(sbuf, sizeof(sbuf),
@@ -1354,6 +1412,9 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
                   vramNeed.usesMultiDiffusion ? ", MultiDiffusion" : "",
                   vramNeed.overBudget96GB ? ", WARN >92GB" : "");
     pStatus_->setValue(sbuf);
+    int tick = 0;
+    pRefreshTick_->getValue(tick);
+    pRefreshTick_->setValue(tick + 1);
   }
 
   void onSaveOutputClicked(double currentTime) {
@@ -1387,10 +1448,16 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
       }
     }
     if (last > first) {
-      std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
-      if (!probeLast) {
-        std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
-        if (probePrev) --last;
+      bool endOk = false;
+      try {
+        std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
+        endOk = (probeLast != nullptr);
+      } catch (...) { endOk = false; }
+      if (!endOk) {
+        try {
+          std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+          if (probePrev) --last;
+        } catch (...) {}
       }
     }
     if (last < first) {
@@ -1520,6 +1587,7 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
   OFX::StringParam* pSaveToken_ = nullptr;
   OFX::IntParam* pRefreshTick_ = nullptr;
 
+  bool inChangedParam_ = false;
   std::mutex ramCacheMu_;
   RamEntry ramCache_[2];
 };

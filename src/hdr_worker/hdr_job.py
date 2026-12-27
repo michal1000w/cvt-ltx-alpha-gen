@@ -83,7 +83,7 @@ class Progress:
                 pass
 
     def cancelled(self) -> bool:
-        return not self.finished and self.win.gone()
+        return not self.finished and self.win.cancelled()
 
     def close(self) -> None:
         with self.lock:
@@ -290,7 +290,13 @@ class ResidentHdrChannel:
         sock_dir = os.path.dirname(self.sock_path)
         os.makedirs(sock_dir, mode=0o700, exist_ok=True)
         try:
-            os.chmod(sock_dir, 0o700)
+            res_dir = os.path.realpath(sock_dir)
+            home_res = os.path.realpath(os.path.expanduser("~"))
+            if res_dir not in ("/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", home_res):
+                st_d = os.lstat(res_dir)
+                import stat as _stat
+                if _stat.S_ISDIR(st_d.st_mode) and st_d.st_uid == os.getuid():
+                    os.chmod(res_dir, 0o700)
         except OSError:
             pass
         lock_fd = os.open(self.sock_path + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)

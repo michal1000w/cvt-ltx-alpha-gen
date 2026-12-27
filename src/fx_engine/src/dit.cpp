@@ -1,0 +1,671 @@
+#include "ltxfx/dit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+#include "ltxfx/metal_kernels.h"
+
+namespace ltxfx {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kSqrt2OverPi = 0.7978845608028654f;
+
+std::vector<mx::array> geluTanhUncompiled(const std::vector<mx::array>& inputs) {
+  const mx::array& x = inputs[0];
+  mx::array x3 = mx::multiply(mx::multiply(x, x), x);
+  mx::array inner = mx::multiply(
+      mx::array(kSqrt2OverPi, x.dtype()),
+      mx::add(x, mx::multiply(mx::array(0.044715f, x.dtype()), x3)));
+  return {mx::multiply(
+      mx::multiply(mx::array(0.5f, x.dtype()), x),
+      mx::add(mx::array(1.0f, x.dtype()), mx::tanh(inner)))};
+}
+
+mx::array geluTanh(const mx::array& x) {
+  static auto compiled = mx::compile(
+      std::function<std::vector<mx::array>(const std::vector<mx::array>&)>(geluTanhUncompiled),
+      /*shapeless=*/true);
+  return compiled({x})[0];
+}
+
+mx::array siluFp32(const mx::array& x) {
+  return mx::multiply(x, mx::sigmoid(x));
+}
+
+mx::array linearFp32(const LinearWeights& lw, const mx::array& x_fp32) {
+  mx::array w = lw.quantized
+                    ? mx::astype(mx::dequantize(lw.weight, *lw.scales, lw.biases, lw.group_size, lw.bits), mx::float32)
+                    : mx::astype(lw.weight, mx::float32);
+  mx::array y = mx::matmul(x_fp32, mx::transpose(w));
+  if (lw.bias.has_value()) {
+    y = mx::add(y, mx::astype(*lw.bias, mx::float32));
+  }
+  return y;
+}
+
+std::vector<int> planAxisTileStarts(int total, int tile) {
+  if (total <= tile) return {0};
+  const int max_stride = std::max(1, tile / 2);
+  const int num_tiles = 1 + (total - tile + max_stride - 1) / max_stride;
+  std::vector<int> starts;
+  starts.reserve(static_cast<size_t>(num_tiles));
+  for (int i = 0; i < num_tiles; ++i) {
+    int st = (num_tiles == 1)
+                 ? 0
+                 : static_cast<int>(std::lround(
+                       static_cast<double>(i) * static_cast<double>(total - tile) /
+                       static_cast<double>(num_tiles - 1)));
+    st = std::clamp(st, 0, total - tile);
+    if (starts.empty() || starts.back() != st) starts.push_back(st);
+  }
+  if (starts.back() != total - tile) starts.push_back(total - tile);
+  return starts;
+}
+
+}  // namespace
+
+mx::array computeTimestepEmbeddingFp32(const mx::array& t_scaled, int dim) {
+  const int half = dim / 2;
+  mx::array idx = mx::arange(0, half, mx::float32);
+  mx::array exponent = mx::multiply(
+      mx::array(-std::log(10000.0f) / static_cast<float>(half), mx::float32), idx);
+  mx::array freqs = mx::exp(exponent);
+  mx::array t_col = mx::expand_dims(mx::astype(t_scaled, mx::float32), -1);
+  mx::array args = mx::multiply(t_col, mx::expand_dims(freqs, 0));
+  return mx::concatenate({mx::cos(args), mx::sin(args)}, -1);
+}
+
+StepScalars computeStepScalarsFp64(float sigma_f, float sigma_next_f, float eta_f) {
+  const double sigma = static_cast<double>(sigma_f);
+  const double sigma_next = static_cast<double>(sigma_next_f);
+  const double eta = std::clamp(static_cast<double>(eta_f), 0.0, 1.0);
+
+  StepScalars out;
+  if (sigma_next <= 0.0 || sigma <= 1e-7) {
+    out.c_x = 0.0f;
+    out.c_x0 = 1.0f;
+    out.c_noise = 0.0f;
+    return out;
+  }
+  if (eta <= 0.0) {
+    const double r = sigma_next / sigma;
+    out.c_x = static_cast<float>(r);
+    out.c_x0 = static_cast<float>(1.0 - r);
+    out.c_noise = 0.0f;
+    return out;
+  }
+
+  const double downstep_ratio = 1.0 + (sigma_next / sigma - 1.0) * eta;
+  const double sigma_down = sigma_next * downstep_ratio;
+  const double alpha_next = 1.0 - sigma_next;
+  const double alpha_down = 1.0 - sigma_down;
+  if (alpha_down <= 1e-9 || sigma_down < 0.0) {
+    const double r = sigma_next / sigma;
+    out.c_x = static_cast<float>(r);
+    out.c_x0 = static_cast<float>(1.0 - r);
+    out.c_noise = 0.0f;
+    return out;
+  }
+
+  const double r = sigma_down / sigma;
+  const double ar = alpha_next / alpha_down;
+  const double renoise_sq = std::max(0.0, sigma_next * sigma_next - sigma_down * sigma_down * ar * ar);
+  out.c_x = static_cast<float>(ar * r);
+  out.c_x0 = static_cast<float>(ar * (1.0 - r));
+  out.c_noise = static_cast<float>(std::sqrt(renoise_sq));
+  return out;
+}
+
+std::vector<MultiDiffTile> planMultiDiffusionTiles(int latent_h, int latent_w) {
+  if (latent_h <= 0 || latent_w <= 0) {
+    throw std::invalid_argument("planMultiDiffusionTiles requires positive latent dimensions");
+  }
+  const int pad_h = latent_h * 32;
+  const int pad_w = latent_w * 32;
+  if (static_cast<int64_t>(pad_h) * pad_w <= 2200000LL && pad_h <= 2048 && pad_w <= 2048) {
+    MultiDiffTile single;
+    single.y0 = 0;
+    single.y1 = latent_h;
+    single.x0 = 0;
+    single.x1 = latent_w;
+    single.touch_top = single.touch_bottom = single.touch_left = single.touch_right = true;
+    return {single};
+  }
+
+  int tile_h = std::min(latent_h, 64);
+  int tile_w = std::min(latent_w, 64);
+  if (tile_h * tile_w > 2048) {
+    const double aspect = static_cast<double>(latent_w) / static_cast<double>(latent_h);
+    tile_h = std::clamp(static_cast<int>(std::floor(std::sqrt(2048.0 / aspect))), 16, std::min(latent_h, 64));
+    tile_w = std::clamp(2048 / tile_h, 16, std::min(latent_w, 64));
+    while (tile_h * tile_w > 2048 && (tile_h > 16 || tile_w > 16)) {
+      if (tile_w >= tile_h && tile_w > 16) --tile_w;
+      else if (tile_h > 16) --tile_h;
+    }
+  }
+
+  auto ys = planAxisTileStarts(latent_h, tile_h);
+  auto xs = planAxisTileStarts(latent_w, tile_w);
+  std::vector<MultiDiffTile> tiles;
+  tiles.reserve(ys.size() * xs.size());
+  for (size_t yi = 0; yi < ys.size(); ++yi) {
+    for (size_t xi = 0; xi < xs.size(); ++xi) {
+      MultiDiffTile t;
+      t.y0 = ys[yi];
+      t.y1 = std::min(latent_h, t.y0 + tile_h);
+      t.x0 = xs[xi];
+      t.x1 = std::min(latent_w, t.x0 + tile_w);
+      t.touch_top = (yi == 0);
+      t.touch_bottom = (yi + 1 == ys.size());
+      t.touch_left = (xi == 0);
+      t.touch_right = (xi + 1 == xs.size());
+      tiles.push_back(t);
+    }
+  }
+  return tiles;
+}
+
+std::vector<float> buildZeroCliffTileWeights1D(int len, bool touch_lo, bool touch_hi, int ov_lo, int ov_hi) {
+  std::vector<float> w(static_cast<size_t>(len), 1.0f);
+  if (len <= 1) return w;
+  if (!touch_lo && ov_lo > 0) {
+    const int span = std::min(ov_lo, len);
+    if (span > 1) {
+      for (int k = 0; k < span; ++k) {
+        float u = static_cast<float>(k) / static_cast<float>(span);
+        w[static_cast<size_t>(k)] = std::min(w[static_cast<size_t>(k)], 0.5f * (1.0f - std::cos(kPi * u)));
+      }
+    }
+  }
+  if (!touch_hi && ov_hi > 0) {
+    const int span = std::min(ov_hi, len);
+    if (span > 1) {
+      for (int k = 0; k < span; ++k) {
+        float u = static_cast<float>(k) / static_cast<float>(span);
+        const size_t idx = static_cast<size_t>(len - 1 - k);
+        w[idx] = std::min(w[idx], 0.5f * (1.0f - std::cos(kPi * u)));
+      }
+    }
+  }
+  return w;
+}
+
+std::pair<mx::array, mx::array> computeVideoRopeCosSin(
+    int latent_f,
+    int latent_h,
+    int latent_w,
+    float frame_rate) {
+  if (latent_f <= 0 || latent_h <= 0 || latent_w <= 0 || !(frame_rate > 0.0f)) {
+    throw std::invalid_argument("computeVideoRopeCosSin requires positive dimensions and frame_rate");
+  }
+  constexpr int kInnerDim = 4096;
+  constexpr int kNumPosDims = 3;
+  constexpr int kNumFreqs = kInnerDim / (2 * kNumPosDims);       // 682
+  constexpr int kHalfDim = kInnerDim / 2;                        // 2048
+  constexpr int kPadSize = kHalfDim - kNumFreqs * kNumPosDims;   // 2
+  constexpr double kTheta = 10000.0;
+  constexpr float kMaxPos[3] = {20.0f, 2048.0f, 2048.0f};
+
+  std::vector<float> freq_indices(kNumFreqs);
+  for (int j = 0; j < kNumFreqs; ++j) {
+    double t = static_cast<double>(j) / static_cast<double>(kNumFreqs - 1);
+    freq_indices[j] = static_cast<float>(std::pow(kTheta, t) * (static_cast<double>(kPi) / 2.0));
+  }
+
+  std::vector<float> f_mids(latent_f);
+  for (int i = 0; i < latent_f; ++i) {
+    float s = std::max(0.0f, static_cast<float>(i * 8 + 1 - 8));
+    float e = std::max(0.0f, static_cast<float>((i + 1) * 8 + 1 - 8));
+    f_mids[i] = ((s + e) * 0.5f) / frame_rate;
+  }
+  std::vector<float> h_mids(latent_h);
+  for (int y = 0; y < latent_h; ++y) h_mids[y] = static_cast<float>(y) * 32.0f + 16.0f;
+  std::vector<float> w_mids(latent_w);
+  for (int x = 0; x < latent_w; ++x) w_mids[x] = static_cast<float>(x) * 32.0f + 16.0f;
+
+  const int n_tok = latent_f * latent_h * latent_w;
+  std::vector<float> cos_buf(static_cast<size_t>(n_tok) * kHalfDim);
+  std::vector<float> sin_buf(static_cast<size_t>(n_tok) * kHalfDim);
+
+  size_t tok = 0;
+  for (int f = 0; f < latent_f; ++f) {
+    const float pt = (f_mids[f] / kMaxPos[0]) * 2.0f - 1.0f;
+    for (int y = 0; y < latent_h; ++y) {
+      const float ph = (h_mids[y] / kMaxPos[1]) * 2.0f - 1.0f;
+      for (int x = 0; x < latent_w; ++x) {
+        const float pw = (w_mids[x] / kMaxPos[2]) * 2.0f - 1.0f;
+        float* c_row = cos_buf.data() + tok * kHalfDim;
+        float* s_row = sin_buf.data() + tok * kHalfDim;
+        for (int p = 0; p < kPadSize; ++p) {
+          c_row[p] = 1.0f;
+          s_row[p] = 0.0f;
+        }
+        for (int j = 0; j < kNumFreqs; ++j) {
+          const float fi = freq_indices[j];
+          const int base = kPadSize + j * 3;
+          c_row[base + 0] = std::cos(fi * pt);
+          s_row[base + 0] = std::sin(fi * pt);
+          c_row[base + 1] = std::cos(fi * ph);
+          s_row[base + 1] = std::sin(fi * ph);
+          c_row[base + 2] = std::cos(fi * pw);
+          s_row[base + 2] = std::sin(fi * pw);
+        }
+        ++tok;
+      }
+    }
+  }
+
+  mx::array cos_arr(cos_buf.data(), {n_tok, 32, 64}, mx::float32);
+  mx::array sin_arr(sin_buf.data(), {n_tok, 32, 64}, mx::float32);
+  mx::eval({cos_arr, sin_arr});
+  return {cos_arr, sin_arr};
+}
+
+std::pair<mx::array, mx::array> FxVideoDit::runAdaLnFp32(
+    const AdaLnWeights& adaln,
+    const mx::array& t_emb_fp32) {
+  mx::array h = siluFp32(linearFp32(adaln.emb_linear1, t_emb_fp32));
+  mx::array embedded = linearFp32(adaln.emb_linear2, h);
+  mx::array params = linearFp32(adaln.linear, siluFp32(embedded));
+  return {mx::astype(params, mx::bfloat16), mx::astype(embedded, mx::bfloat16)};
+}
+
+FxVideoDit::TextKvCache FxVideoDit::precomputeTextKvForStep(
+    const mx::array& video_text_bf16,
+    float sigma) const {
+  const float ts_arr[1] = {sigma * 1000.0f};
+  mx::array t_emb_sigma = computeTimestepEmbeddingFp32(mx::array(ts_arr, {1}, mx::float32), 256);
+  auto [prompt_params_flat, _unused] = runAdaLnFp32(weights_.prompt_adaln_single, t_emb_sigma);
+  mx::array prompt_params = mx::reshape(prompt_params_flat, {2, 4096});
+
+  const int num_blocks = static_cast<int>(weights_.blocks.size());
+  TextKvCache cache;
+  cache.k.reserve(num_blocks);
+  cache.v.reserve(num_blocks);
+
+  for (int b = 0; b < num_blocks; ++b) {
+    const DitBlockWeights& blk = weights_.blocks[b];
+    mx::array vp = mx::add(prompt_params, blk.prompt_scale_shift_table);
+    mx::array vp_shift = mx::slice(vp, {0, 0}, {1, 4096});
+    mx::array vp_scale = mx::slice(vp, {1, 0}, {2, 4096});
+    mx::array text_scaled = fusedDitPromptModulateMetal(video_text_bf16, vp_shift, vp_scale);
+    mx::array kv_raw = blk.attn2_kv.forward(text_scaled, /*add_bias=*/false);
+    auto [k, v] = fusedDitAttn2KvNorm(kv_raw, blk.attn2_kv_bias, blk.attn2_k_norm);
+    cache.k.push_back(std::move(k));
+    cache.v.push_back(std::move(v));
+  }
+  std::vector<mx::array> all;
+  all.reserve(num_blocks * 2);
+  for (int b = 0; b < num_blocks; ++b) {
+    all.push_back(cache.k[b]);
+    all.push_back(cache.v[b]);
+  }
+  mx::eval(all);
+  return cache;
+}
+
+mx::array FxVideoDit::forwardVelocity(
+    const mx::array& tokens_bf16,
+    const mx::array& binary_mask_n_fp32,
+    float sigma,
+    int tokens_per_frame,
+    const mx::array& video_text_bf16,
+    const mx::array& cos_rope,
+    const mx::array& sin_rope,
+    const TextKvCache* precomputed_text_kv) const {
+  if (!loaded()) {
+    throw std::runtime_error("FxVideoDit weights are not loaded");
+  }
+  const int n_tokens = tokens_bf16.shape(0);
+  if (n_tokens <= 0 || tokens_per_frame <= 0 || tokens_per_frame > n_tokens ||
+      binary_mask_n_fp32.ndim() != 1 || binary_mask_n_fp32.shape(0) != n_tokens) {
+    throw std::invalid_argument("FxVideoDit::forwardVelocity invalid token or mask shapes");
+  }
+  const int eval_every = (n_tokens > 32000) ? 1 : ((n_tokens > 16000) ? 2 : 6);
+
+  mx::array hidden = weights_.patchify_proj.forward(mx::astype(tokens_bf16, mx::bfloat16), true);
+
+  // LTX-2.5 keyframes_abs_pos_embedding on first latent frame [0, lh*lw)
+  {
+    mx::array first_frame = mx::slice(hidden, {0, 0}, {tokens_per_frame, 4096});
+    first_frame = mx::add(first_frame, weights_.keyframes_abs_pos_embedding);
+    if (tokens_per_frame < n_tokens) {
+      mx::array rest = mx::slice(hidden, {tokens_per_frame, 0}, {n_tokens, 4096});
+      hidden = mx::concatenate({first_frame, rest}, 0);
+    } else {
+      hidden = first_frame;
+    }
+  }
+
+  // Strictly 2 AdaLN modes in FP32: Mode 0 = sigma*1000 (denoise m=1), Mode 1 = 0.0 (preserved clean m=0)
+  const float two_ts[2] = {sigma * 1000.0f, 0.0f};
+  mx::array t_emb_2 = computeTimestepEmbeddingFp32(mx::array(two_ts, {2}, mx::float32), 256);
+  auto [adaln_params_2_flat, embedded_ts_2] = runAdaLnFp32(weights_.adaln_single, t_emb_2);
+  mx::array adaln_params_2 = mx::reshape(adaln_params_2_flat, {2, 9, 4096});
+  mx::array embedded_ts_sigma = mx::slice(embedded_ts_2, {0, 0}, {1, 4096});
+
+  mx::array prompt_params{0.0f};
+  if (!precomputed_text_kv) {
+    mx::array t_emb_sigma = mx::slice(t_emb_2, {0, 0}, {1, 256});
+    auto [prompt_params_flat, _unused] = runAdaLnFp32(weights_.prompt_adaln_single, t_emb_sigma);
+    prompt_params = mx::reshape(prompt_params_flat, {2, 4096});
+  }
+
+  const float sdpa_scale = 1.0f / std::sqrt(128.0f);
+  const int num_blocks = static_cast<int>(weights_.blocks.size());
+
+  for (int b = 0; b < num_blocks; ++b) {
+    const DitBlockWeights& blk = weights_.blocks[b];
+    mx::array p = mx::add(adaln_params_2, mx::expand_dims(blk.scale_shift_table, 0));
+    auto getMode = [&](int idx) -> mx::array {
+      return mx::squeeze(mx::slice(p, {0, idx, 0}, {2, idx + 1, 4096}), 1);
+    };
+
+    // 1. Single-Stream Bidirectional 3D Self-Attention (N tokens -> 4x less attention FLOPs than 2N!)
+    {
+      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(0), getMode(1), binary_mask_n_fp32);
+      mx::array qkvg_raw = blk.attn1_qkvg.forward(normed, /*add_bias=*/false);
+      auto [q, k, v, gate_logits] = fusedDitAttn1QkvgNormRopeSingle(
+          qkvg_raw, blk.attn1_qkvg_bias, blk.attn1_q_norm, blk.attn1_k_norm, cos_rope, sin_rope);
+      mx::array sdpa_out = mx::fast::scaled_dot_product_attention(
+          q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+      mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
+      mx::array sa_out = blk.attn1_out.forward(gated, /*add_bias=*/true);
+      hidden = fusedResidualGatePerTokenMask(hidden, sa_out, getMode(2), binary_mask_n_fp32);
+    }
+
+    // 2. Prompt Cross-Attention
+    {
+      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(6), getMode(7), binary_mask_n_fp32);
+      mx::array qg_raw = blk.attn2_qg.forward(normed, /*add_bias=*/false);
+      auto [q, gate_logits] = fusedDitAttn2QgNorm(qg_raw, blk.attn2_qg_bias, blk.attn2_q_norm);
+
+      mx::array sdpa_out{0.0f};
+      if (precomputed_text_kv) {
+        sdpa_out = mx::fast::scaled_dot_product_attention(
+            q, precomputed_text_kv->k[b], precomputed_text_kv->v[b],
+            sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+      } else {
+        mx::array vp = mx::add(prompt_params, blk.prompt_scale_shift_table);
+        mx::array vp_shift = mx::slice(vp, {0, 0}, {1, 4096});
+        mx::array vp_scale = mx::slice(vp, {1, 0}, {2, 4096});
+        mx::array text_scaled = fusedDitPromptModulateMetal(video_text_bf16, vp_shift, vp_scale);
+        mx::array kv_raw = blk.attn2_kv.forward(text_scaled, /*add_bias=*/false);
+        auto [k, v] = fusedDitAttn2KvNorm(kv_raw, blk.attn2_kv_bias, blk.attn2_k_norm);
+        sdpa_out = mx::fast::scaled_dot_product_attention(
+            q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+      }
+      mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
+      mx::array ca_out = blk.attn2_out.forward(gated, /*add_bias=*/true);
+      hidden = fusedResidualGatePerTokenMask(hidden, ca_out, getMode(8), binary_mask_n_fp32);
+    }
+
+    // 3. Feed-Forward
+    {
+      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(3), getMode(4), binary_mask_n_fp32);
+      mx::array ff_h = geluTanh(blk.ff_proj_in.forward(normed, /*add_bias=*/false));
+      mx::array ff_out = blk.ff_proj_out.forward(ff_h, /*add_bias=*/false);
+      hidden = fusedResidualGatePerTokenMask(hidden, ff_out, getMode(5), binary_mask_n_fp32);
+    }
+
+    if ((b + 1) % eval_every == 0 && (b + 1) < num_blocks) {
+      mx::eval(hidden);
+    }
+  }
+
+  // Output block (for strictly binary mask, m=0 tokens are clamped back to clean_latent in step update)
+  mx::array out_ss = mx::add(weights_.scale_shift_table, embedded_ts_sigma);
+  mx::array out_shift = mx::slice(out_ss, {0, 0}, {1, 4096});
+  mx::array out_scale = mx::slice(out_ss, {1, 0}, {2, 4096});
+  mx::array normed_out = fusedDitFinalNormAdalnMetal(
+      hidden, out_shift, out_scale, static_cast<uint32_t>(n_tokens));
+  mx::array vel = weights_.proj_out.forward(normed_out, /*add_bias=*/true);
+  mx::eval(vel);
+  return vel;
+}
+
+std::pair<mx::array, bool> FxVideoDit::denoise(
+    const mx::array& clean_latent,
+    const mx::array& binary_mask_5d,
+    const mx::array& video_text,
+    const std::vector<float>& sigmas,
+    float eta,
+    float fps,
+    uint64_t seed,
+    const std::function<void(int, int)>& on_step,
+    const CancelFn& is_cancelled) const {
+  if (clean_latent.ndim() != 5 || clean_latent.shape(0) != 1 || clean_latent.shape(1) != 128) {
+    throw std::invalid_argument("FxVideoDit::denoise expects (1, 128, Lf, Lh, Lw) clean_latent");
+  }
+  if (binary_mask_5d.ndim() != 5 || binary_mask_5d.shape(0) != 1 || binary_mask_5d.shape(1) != 1 ||
+      binary_mask_5d.shape(2) != clean_latent.shape(2) ||
+      binary_mask_5d.shape(3) != clean_latent.shape(3) ||
+      binary_mask_5d.shape(4) != clean_latent.shape(4)) {
+    throw std::invalid_argument("FxVideoDit::denoise binary_mask_5d shape mismatch");
+  }
+  if (sigmas.size() < 2) {
+    throw std::invalid_argument("sigmas schedule must have at least 2 entries");
+  }
+  for (size_t i = 0; i < sigmas.size(); ++i) {
+    if (!std::isfinite(sigmas[i]) || sigmas[i] < 0.0f) {
+      throw std::invalid_argument("sigmas schedule contains non-finite or negative value");
+    }
+    if (i + 1 < sigmas.size() && !(sigmas[i] > sigmas[i + 1])) {
+      throw std::invalid_argument("sigmas schedule must be strictly decreasing");
+    }
+  }
+
+  const float cond_fps = std::min((fps > 0.0f && std::isfinite(fps)) ? fps : 24.0f, 30.0f);
+  const int lf = clean_latent.shape(2);
+  const int lh = clean_latent.shape(3);
+  const int lw = clean_latent.shape(4);
+  const int n_tokens = lf * lh * lw;
+  const int num_steps = static_cast<int>(sigmas.size()) - 1;
+  const float eta_clamped = std::clamp(std::isfinite(eta) ? eta : 0.0f, 0.0f, 1.0f);
+
+  const mx::array text_2d = (video_text.ndim() == 3) ? mx::squeeze(video_text, 0) : video_text;
+  const mx::array text_bf16 = mx::astype(text_2d, mx::bfloat16);
+
+  // Clean tokens: (N, 128) bf16, strictly binary mask: (N,) fp32 in {0.0f, 1.0f}
+  mx::array clean_tokens = mx::reshape(
+      mx::transpose(mx::astype(clean_latent, mx::bfloat16), {0, 2, 3, 4, 1}),
+      {n_tokens, 128});
+  mx::array mask_flat = mx::reshape(mx::astype(binary_mask_5d, mx::float32), {n_tokens});
+  mask_flat = mx::where(
+      mx::greater_equal(mask_flat, mx::array(0.5f, mx::float32)),
+      mx::array(1.0f, mx::float32),
+      mx::array(0.0f, mx::float32));
+
+  // Initial latent state: x_0 = m * ((1 - s0)*clean + s0*eps_0) + (1 - m)*clean
+  mx::array eps_0_fp32 = mx::random::normal(
+      {n_tokens, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(seed));
+  mx::array clean_fp32 = mx::astype(clean_tokens, mx::float32);
+  mx::array noised_fp32 = (sigmas[0] >= 1.0f)
+                              ? eps_0_fp32
+                              : mx::add(
+                                    mx::multiply(eps_0_fp32, mx::array(sigmas[0], mx::float32)),
+                                    mx::multiply(clean_fp32, mx::array(1.0f - sigmas[0], mx::float32)));
+  mx::array m_col = mx::expand_dims(mask_flat, 1);
+  mx::array x_tokens = mx::astype(
+      mx::where(mx::greater_equal(m_col, mx::array(0.5f, mx::float32)), noised_fp32, clean_fp32),
+      mx::bfloat16);
+  mx::eval({clean_tokens, mask_flat, x_tokens});
+  eps_0_fp32 = mx::array(0.0f);
+  clean_fp32 = mx::array(0.0f);
+  noised_fp32 = mx::array(0.0f);
+
+  // Ancestral RNG stream matching ltx-pipelines-mlx samplers.py:202,252
+  mx::array ancestral_key = mx::random::key(seed + 10000ULL);
+  mx::array dummy_noise = mx::zeros({1}, mx::float32);
+  mx::eval(dummy_noise);
+
+  const auto tiles = planMultiDiffusionTiles(lh, lw);
+  const bool use_multidiff = (tiles.size() > 1);
+
+  if (!use_multidiff) {
+    auto [cos_r, sin_r] = computeVideoRopeCosSin(lf, lh, lw, cond_fps);
+    for (int i = 0; i < num_steps; ++i) {
+      if (is_cancelled && is_cancelled()) {
+        throw std::runtime_error("cancelled");
+      }
+      const float sigma = sigmas[i];
+      const float sigma_next = sigmas[i + 1];
+      const StepScalars sc = computeStepScalarsFp64(sigma, sigma_next, eta_clamped);
+
+      mx::array vel = forwardVelocity(
+          x_tokens, mask_flat, sigma, lh * lw, text_bf16, cos_r, sin_r, nullptr);
+
+      mx::array step_noise = dummy_noise;
+      if (sc.c_noise > 0.0f) {
+        auto keys = mx::random::split(ancestral_key, 2);
+        ancestral_key = mx::slice(keys, {0, 0}, {1, 2});
+        ancestral_key = mx::squeeze(ancestral_key, 0);
+        mx::array step_key = mx::squeeze(mx::slice(keys, {1, 0}, {2, 2}), 0);
+        step_noise = mx::random::normal({n_tokens, 128}, mx::float32, 0.0f, 1.0f, step_key);
+      }
+
+      x_tokens = fusedEulerAncestralMaskedStepMetal(
+          x_tokens, vel, clean_tokens, mask_flat, step_noise,
+          sigma, sc.c_x, sc.c_x0, sc.c_noise);
+      mx::eval(x_tokens);
+      if (on_step) on_step(i + 1, num_steps);
+    }
+
+    mx::array out_latent = mx::transpose(mx::reshape(x_tokens, {1, lf, lh, lw, 128}), {0, 4, 1, 2, 3});
+    mx::eval(out_latent);
+    return {out_latent, false};
+  }
+
+  // --- MultiDiffusion Per-Step Spatial Tiled Fusion Path (4K / 6K / 8K) ---
+  mx::array x_grid = mx::reshape(x_tokens, {1, lf, lh, lw, 128});
+  mx::array mask_grid = mx::reshape(mask_flat, {1, lf, lh, lw});
+
+  struct PreparedTile {
+    MultiDiffTile box;
+    mx::array mask_2d{0.0f};
+    mx::array cos_r{0.0f};
+    mx::array sin_r{0.0f};
+    mx::array tile_bin_mask{0.0f};
+  };
+  std::vector<PreparedTile> prepared;
+  prepared.reserve(tiles.size());
+
+  for (size_t ti = 0; ti < tiles.size(); ++ti) {
+    const auto& tb = tiles[ti];
+    const int th = tb.y1 - tb.y0;
+    const int tw = tb.x1 - tb.x0;
+    int ov_top = 0, ov_bot = 0, ov_left = 0, ov_right = 0;
+    for (size_t tj = 0; tj < tiles.size(); ++tj) {
+      if (ti == tj) continue;
+      const auto& nb = tiles[tj];
+      if (nb.x0 == tb.x0 && nb.x1 == tb.x1) {
+        if (nb.y0 < tb.y0 && nb.y1 > tb.y0) ov_top = std::max(ov_top, nb.y1 - tb.y0);
+        if (nb.y0 < tb.y1 && nb.y1 > tb.y1) ov_bot = std::max(ov_bot, tb.y1 - nb.y0);
+      }
+      if (nb.y0 == tb.y0 && nb.y1 == tb.y1) {
+        if (nb.x0 < tb.x0 && nb.x1 > tb.x0) ov_left = std::max(ov_left, nb.x1 - tb.x0);
+        if (nb.x0 < tb.x1 && nb.x1 > tb.x1) ov_right = std::max(ov_right, tb.x1 - nb.x0);
+      }
+    }
+    auto wy = buildZeroCliffTileWeights1D(th, tb.touch_top, tb.touch_bottom, ov_top, ov_bot);
+    auto wx = buildZeroCliffTileWeights1D(tw, tb.touch_left, tb.touch_right, ov_left, ov_right);
+    std::vector<float> m2d(static_cast<size_t>(th) * tw);
+    for (int r = 0; r < th; ++r) {
+      for (int c = 0; c < tw; ++c) m2d[static_cast<size_t>(r) * tw + c] = wy[r] * wx[c];
+    }
+    PreparedTile pt;
+    pt.box = tb;
+    pt.mask_2d = mx::array(m2d.data(), {1, 1, th, tw, 1}, mx::float32);
+    pt.tile_bin_mask = mx::reshape(
+        mx::slice(mask_grid, {0, 0, tb.y0, tb.x0}, {1, lf, tb.y1, tb.x1}),
+        {lf * th * tw});
+
+    bool reused = false;
+    for (const auto& prev : prepared) {
+      if ((prev.box.y1 - prev.box.y0) == th && (prev.box.x1 - prev.box.x0) == tw) {
+        pt.cos_r = prev.cos_r;
+        pt.sin_r = prev.sin_r;
+        reused = true;
+        break;
+      }
+    }
+    if (!reused) {
+      auto [cr, sr] = computeVideoRopeCosSin(lf, th, tw, cond_fps);
+      pt.cos_r = std::move(cr);
+      pt.sin_r = std::move(sr);
+    }
+    mx::eval({pt.mask_2d, pt.tile_bin_mask});
+    prepared.push_back(std::move(pt));
+  }
+
+  for (int i = 0; i < num_steps; ++i) {
+    if (is_cancelled && is_cancelled()) {
+      throw std::runtime_error("cancelled");
+    }
+    const float sigma = sigmas[i];
+    const float sigma_next = sigmas[i + 1];
+    const StepScalars sc = computeStepScalarsFp64(sigma, sigma_next, eta_clamped);
+
+    TextKvCache text_kv = precomputeTextKvForStep(text_bf16, sigma);
+    mx::array vel_acc = mx::zeros({1, lf, lh, lw, 128}, mx::float32);
+    mx::array wgt_acc = mx::zeros({1, 1, lh, lw, 1}, mx::float32);
+
+    for (const auto& pt : prepared) {
+      if (is_cancelled && is_cancelled()) {
+        throw std::runtime_error("cancelled");
+      }
+      const auto& tb = pt.box;
+      const int th = tb.y1 - tb.y0;
+      const int tw = tb.x1 - tb.x0;
+      const int n_tile = lf * th * tw;
+
+      mx::array t_sub = mx::reshape(
+          mx::slice(x_grid, {0, 0, tb.y0, tb.x0, 0}, {1, lf, tb.y1, tb.x1, 128}),
+          {n_tile, 128});
+      mx::array v_tile = forwardVelocity(
+          t_sub, pt.tile_bin_mask, sigma, th * tw, text_bf16, pt.cos_r, pt.sin_r, &text_kv);
+      mx::array v_grid = mx::reshape(mx::astype(v_tile, mx::float32), {1, lf, th, tw, 128});
+
+      mx::array cur_v = mx::slice(vel_acc, {0, 0, tb.y0, tb.x0, 0}, {1, lf, tb.y1, tb.x1, 128});
+      vel_acc = mx::slice_update(
+          vel_acc, mx::add(cur_v, mx::multiply(v_grid, pt.mask_2d)),
+          {0, 0, tb.y0, tb.x0, 0}, {1, lf, tb.y1, tb.x1, 128});
+
+      mx::array cur_w = mx::slice(wgt_acc, {0, 0, tb.y0, tb.x0, 0}, {1, 1, tb.y1, tb.x1, 1});
+      wgt_acc = mx::slice_update(
+          wgt_acc, mx::add(cur_w, pt.mask_2d),
+          {0, 0, tb.y0, tb.x0, 0}, {1, 1, tb.y1, tb.x1, 1});
+      mx::eval({vel_acc, wgt_acc});
+    }
+
+    mx::array vel_global = mx::reshape(
+        mx::astype(mx::divide(vel_acc, mx::maximum(wgt_acc, mx::array(1e-6f, mx::float32))), mx::bfloat16),
+        {n_tokens, 128});
+
+    // Draw full-canvas ancestral step_noise ONCE globally after MultiDiffusion fusion!
+    mx::array step_noise = dummy_noise;
+    if (sc.c_noise > 0.0f) {
+      auto keys = mx::random::split(ancestral_key, 2);
+      ancestral_key = mx::squeeze(mx::slice(keys, {0, 0}, {1, 2}), 0);
+      mx::array step_key = mx::squeeze(mx::slice(keys, {1, 0}, {2, 2}), 0);
+      step_noise = mx::random::normal({n_tokens, 128}, mx::float32, 0.0f, 1.0f, step_key);
+    }
+
+    x_tokens = fusedEulerAncestralMaskedStepMetal(
+        mx::reshape(x_grid, {n_tokens, 128}), vel_global, clean_tokens, mask_flat, step_noise,
+        sigma, sc.c_x, sc.c_x0, sc.c_noise);
+    x_grid = mx::reshape(x_tokens, {1, lf, lh, lw, 128});
+    mx::eval(x_grid);
+    mx::clear_cache();
+    if (on_step) on_step(i + 1, num_steps);
+  }
+
+  mx::array out_latent = mx::transpose(x_grid, {0, 4, 1, 2, 3});
+  mx::eval(out_latent);
+  return {out_latent, true};
+}
+
+}  // namespace ltxfx

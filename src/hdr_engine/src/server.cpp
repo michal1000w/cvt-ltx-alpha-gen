@@ -517,7 +517,23 @@ int runServer(const ServerOptions& opts) {
   if (!parent.empty()) {
     std::error_code ec;
     fs::create_directories(parent, ec);
-    ::chmod(parent.c_str(), 0700);
+    ec.clear();
+    fs::path canon = fs::canonical(parent, ec);
+    if (!ec) {
+      const std::string ps = canon.string();
+      std::string home_s;
+      if (const char* h = std::getenv("HOME"); h && *h) {
+        std::error_code hec;
+        fs::path ch = fs::canonical(fs::path(h), hec);
+        if (!hec) home_s = ch.string();
+      }
+      struct stat pst {};
+      if (ps != "/" && ps != "/tmp" && ps != "/private/tmp" &&
+          ps != "/var/tmp" && ps != "/private/var/tmp" && ps != home_s &&
+          ::lstat(ps.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == ::geteuid()) {
+        ::chmod(ps.c_str(), 0700);
+      }
+    }
   }
 
   writeInfoJson(info_path, opts.engine_config, "loading", "", 0.0);

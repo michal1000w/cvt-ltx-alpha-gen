@@ -61,9 +61,17 @@ build() {  # build <folder> <ON|OFF>
   [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/LTXAlphaGen.ofx" ] || { echo "LTXAlphaGen build FAILED" >&2; exit 1; }
   [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/LTXSDR2HDR.ofx" ] || { echo "LTXSDR2HDR build FAILED" >&2; exit 1; }
   [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/MacOS/LTXVFXSuite.ofx" ] || { echo "LTXVFXSuite build FAILED" >&2; exit 1; }
+  [ -f "$1/LTXFX.ofx.bundle/Contents/MacOS/LTXFX.ofx" ] || { echo "LTXFX build FAILED" >&2; exit 1; }
   if [ -f "$1/LTXAlphaGen.ofx.bundle/Contents/MacOS/ltxag_engine" ]; then
     [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/MacOS/ltxhdr_engine" ] || { echo "ltxhdr_engine build FAILED" >&2; exit 1; }
+    [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/lib/libmlx.dylib" ] || { echo "LTXSDR2HDR libmlx.dylib missing" >&2; exit 1; }
+    [ -f "$1/LTXSDR2HDR.ofx.bundle/Contents/lib/mlx.metallib" ] || { echo "LTXSDR2HDR mlx.metallib missing" >&2; exit 1; }
     [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/MacOS/ltxvfx_engine" ] || { echo "ltxvfx_engine build FAILED" >&2; exit 1; }
+    [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/lib/libmlx.dylib" ] || { echo "LTXVFXSuite libmlx.dylib missing" >&2; exit 1; }
+    [ -f "$1/LTXVFXSuite.ofx.bundle/Contents/lib/mlx.metallib" ] || { echo "LTXVFXSuite mlx.metallib missing" >&2; exit 1; }
+    [ -f "$1/LTXFX.ofx.bundle/Contents/MacOS/ltxfx_engine" ] || { echo "ltxfx_engine build FAILED" >&2; exit 1; }
+    [ -f "$1/LTXFX.ofx.bundle/Contents/lib/libmlx.dylib" ] || { echo "LTXFX libmlx.dylib missing" >&2; exit 1; }
+    [ -f "$1/LTXFX.ofx.bundle/Contents/lib/mlx.metallib" ] || { echo "LTXFX mlx.metallib missing" >&2; exit 1; }
   fi
 }
 
@@ -80,4 +88,4 @@ if [ $SYSTEST = 1 ]; then
     --host "$SYS/ltxag_systest" --work "$SYS/systest_work" --job-python "$TESTPY/bin/python" \
     | grep -E "PASS|FAIL|tests,"
 fi
-echo "Built LTXAlphaGen.ofx.bundle, LTXSDR2HDR.ofx.bundle, and LTXVFXSuite.ofx.bundle in $BUILD ($PORT_VERSION). Next: ./install.sh"
+echo "Built LTXAlphaGen.ofx.bundle, LTXSDR2HDR.ofx.bundle, LTXVFXSuite.ofx.bundle, and LTXFX.ofx.bundle in $BUILD ($PORT_VERSION). Next: ./install.sh"

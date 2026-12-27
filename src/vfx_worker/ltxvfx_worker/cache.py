@@ -89,8 +89,8 @@ def sweep_cache(root: str, cap_gb: float = 100.0) -> tuple[int, int]:
 
     for dirpath, _dirnames, filenames in os.walk(root):
         rel = os.path.relpath(dirpath, root)
-        if rel in ("pending", "jobs", "run", "logs", "bin", "fused-cache", "staging") or rel.startswith(
-            ("pending" + os.sep, "jobs" + os.sep, "fused-cache" + os.sep, "staging" + os.sep)
+        if rel in ("pending", "jobs", "run", "logs", "bin", "fused-cache", "staging", "prompt-cache") or rel.startswith(
+            ("pending" + os.sep, "jobs" + os.sep, "fused-cache" + os.sep, "staging" + os.sep, "prompt-cache" + os.sep)
         ):
             continue
         for fname in filenames:

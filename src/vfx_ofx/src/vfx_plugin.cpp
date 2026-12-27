@@ -1499,8 +1499,15 @@ class VfxSuitePlugin : public OFX::ImageEffect {
 
     for (int i = 0; i < totalFrames; ++i) {
       const int f = first + i;
-      std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(f));
+      std::unique_ptr<OFX::Image> img;
+      try {
+        img.reset(srcClip_->fetchImage(f));
+      } catch (...) {
+        img.reset();
+      }
       if (!img || img->getPixelDepth() != OFX::eBitDepthFloat) {
+        std::string dummyErr;
+        writer.close(dummyErr);
         std::remove(inputBin.c_str());
         pStatus_->setValue("Host failed to deliver float32 source frame " + std::to_string(f));
         return;
@@ -1508,7 +1515,11 @@ class VfxSuitePlugin : public OFX::ImageEffect {
       std::unique_ptr<OFX::Image> mImg;
       std::shared_ptr<const CapturedMaskFrame> cachedMask;
       if (stageWithMask && (maskSrcMode == 1 || (maskSrcMode == 0 && hasRemoveMaskConn))) {
-        mImg.reset(removeMaskClip_->fetchImage(f));
+        try {
+          mImg.reset(removeMaskClip_->fetchImage(f));
+        } catch (...) {
+          mImg.reset();
+        }
         if (!mImg) {
           cachedMask = GlobalMaskCaptureCache::instance().get(nodeId, f, W, H);
           if (!cachedMask) {

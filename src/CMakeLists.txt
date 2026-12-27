@@ -224,3 +224,12 @@ endif()
 if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/vfx_engine/CMakeLists.txt")
   add_subdirectory(vfx_engine)
 endif()
+
+# Independent LTX-FX Video-to-Video AI VFX plugin + native C++20 MLX 0.33.0 LTX-2.5 FX engine.
+set(FX_BUNDLE_DIR ${CMAKE_BINARY_DIR}/LTXFX.ofx.bundle)
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/fx_ofx/CMakeLists.txt")
+  add_subdirectory(fx_ofx)
+endif()
+if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/fx_engine/CMakeLists.txt")
+  add_subdirectory(fx_engine)
+endif()

@@ -233,7 +233,11 @@ bool readVfxJobStatusJson(
   size_t got = 0;
   while (got < body.size()) {
     ssize_t n = ::read(fd, &body[got], body.size() - got);
-    if (n <= 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
     got += static_cast<size_t>(n);
   }
   ::close(fd);

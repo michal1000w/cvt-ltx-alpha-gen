@@ -1,5 +1,7 @@
 #include "hdr_user_config.h"
 
+#include <cerrno>
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -88,7 +90,12 @@ bool saveHdrUserConfig(const UserConfig& cfg) {
   bool ok = true;
   while (off < body.size()) {
     ssize_t n = ::write(fd, body.data() + off, body.size() - off);
-    if (n <= 0) {
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    if (n == 0) {
       ok = false;
       break;
     }

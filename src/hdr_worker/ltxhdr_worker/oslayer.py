@@ -26,6 +26,11 @@ class ProgressWindow:
     def gone(self) -> bool:
         return bool(self.proc) and self.proc.poll() is not None
 
+    def cancelled(self) -> bool:
+        # mac_progress.swift exits with status 1 ONLY when the user explicitly clicks Cancel
+        # (exit 0 = normal close, <0 = headless/WindowServer signal -> do NOT falsely kill the engine!)
+        return bool(self.proc) and self.proc.poll() == 1
+
     def show(self, frac: float, text: str) -> None:
         pct = max(0, min(99, int(frac * 100)))
         self.proc.stdin.write(f"# {text}\n{pct}\n")

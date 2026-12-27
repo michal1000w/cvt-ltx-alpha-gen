@@ -498,7 +498,23 @@ int runServer(const ServerOptions& opts) {
   if (!parent.empty()) {
     std::error_code ec;
     fs::create_directories(parent, ec);
-    ::chmod(parent.c_str(), 0700);
+    ec.clear();
+    fs::path canon = fs::canonical(parent, ec);
+    if (!ec) {
+      const std::string ps = canon.string();
+      std::string home_s;
+      if (const char* h = std::getenv("HOME"); h && *h) {
+        std::error_code hec;
+        fs::path ch = fs::canonical(fs::path(h), hec);
+        if (!hec) home_s = ch.string();
+      }
+      struct stat pst {};
+      if (ps != "/" && ps != "/tmp" && ps != "/private/tmp" &&
+          ps != "/var/tmp" && ps != "/private/var/tmp" && ps != home_s &&
+          ::lstat(ps.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == ::geteuid()) {
+        ::chmod(ps.c_str(), 0700);
+      }
+    }
   }
 
   EngineConfig active_cfg = opts.engine_config;
@@ -572,6 +588,7 @@ int runServer(const ServerOptions& opts) {
   if (const char* home = std::getenv("HOME"); home && *home) {
     allowed_emb_roots.push_back(std::string(home) + "/.cache/ltx-alphagen/mattes");
     allowed_emb_roots.push_back(std::string(home) + "/.cache/ltx-vfx-suite/prompt-cache");
+    allowed_emb_roots.push_back(std::string(home) + "/.cache/ltx-vfx-suite/frames/prompt-cache");
   }
 
   auto last_activity = std::chrono::steady_clock::now();
@@ -674,11 +691,12 @@ int runServer(const ServerOptions& opts) {
             if (!req_emb_raw.empty() && !isSafeModelFilePath(req_emb_raw, allowed_emb_roots)) {
               throw std::invalid_argument("rejected unsafe embeddings_path outside allowed roots: " + req_emb_raw);
             }
-            // Preserve explicit CLI --embeddings override when job request omits embeddings_path for the same task!
+            // Preserve only the immutable CLI --embeddings override when job request omits embeddings_path
+            // (never stick to a previous job's custom Color Hint embedding!).
             const std::string req_emb =
                 (!req_emb_raw.empty())
                     ? req_emb_raw
-                    : ((req_task == engine->config().task) ? engine->config().embeddings_path : "");
+                    : ((req_task == opts.engine_config.task) ? opts.engine_config.embeddings_path : "");
             double req_str_d = req_json.getDouble("lora_strength", static_cast<double>(active_cfg.lora_strength));
             if (!std::isfinite(req_str_d) || req_str_d < 0.0 || req_str_d > 5.0) {
               throw std::invalid_argument("lora_strength out of range [0, 5]");
