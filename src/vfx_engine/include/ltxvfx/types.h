@@ -169,6 +169,34 @@ inline std::pair<int, int> computeWorkingResolution(int h, int w, WorkingScale w
   return {wh, ww};
 }
 
+// Effective internal processing resolution for LTX-2.5 IC-LoRAs:
+// - Applies the requested WorkingScale downscale cap (Native / Adaptive1080 / Preview720).
+// - Enforces a minimum LTX-2.5 training-bucket floor (long edge >= 960 px) for sub-bucket real
+//   footage (long edge in [128, 960), e.g. 262x147, 480x270, 720x405), preventing DiffVAE
+//   kStageMinH=7 edge-duplication wobble, oversized mirror-pad borders, and under-processed centers
+//   (matching Lightricks' official Restore/Refine-Details/Colorization/Deblur/Decompression guidance).
+// - Tiny synthetic test frames (< 128 px) stay untouched so unit tests run instantaneously.
+inline std::pair<int, int> computeEffectiveWorkingResolution(int h, int w, WorkingScale ws) {
+  auto [wh, ww] = computeWorkingResolution(h, w, ws);
+  if (wh <= 0 || ww <= 0) return {wh, ww};
+  const int cur_max = std::max(wh, ww);
+  if (cur_max >= 128 && cur_max < 960) {
+    const double scale = 960.0 / static_cast<double>(cur_max);
+    int uh = std::max(32, static_cast<int>(std::lround(wh * scale)));
+    int uw = std::max(32, static_cast<int>(std::lround(ww * scale)));
+    uh = (uh + 1) & ~1;
+    uw = (uw + 1) & ~1;
+    // Cap aspect-extreme dimension at 1920 so panoramic strips don't blow memory
+    if (std::max(uh, uw) > 1920) {
+      const double c = 1920.0 / static_cast<double>(std::max(uh, uw));
+      uh = std::max(32, (static_cast<int>(std::lround(uh * c)) + 1) & ~1);
+      uw = std::max(32, (static_cast<int>(std::lround(uw * c)) + 1) & ~1);
+    }
+    return {uh, uw};
+  }
+  return {wh, ww};
+}
+
 inline const char* vaePrecisionName(VaePrecision p) {
   return (p == VaePrecision::ExactFp32) ? "fp32" : "auto";
 }

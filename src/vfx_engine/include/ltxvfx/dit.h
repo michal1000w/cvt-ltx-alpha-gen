@@ -101,6 +101,7 @@ class VfxVideoDit {
       const mx::array& target_tokens,
       const mx::array& ref_tokens,
       float sigma,
+      int tokens_per_frame,
       const mx::array& video_text_bf16,
       const mx::array& cos_tgt,
       const mx::array& sin_tgt,

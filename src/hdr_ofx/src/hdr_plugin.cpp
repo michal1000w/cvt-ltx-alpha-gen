@@ -519,6 +519,16 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
 
   ~LtxSdr2HdrEffect() override = default;
 
+  bool getRegionOfDefinition(const OFX::RegionOfDefinitionArguments& args, OfxRectD& rod) override {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    try {
+      rod = srcClip_->getRegionOfDefinition(args.time);
+      return (rod.x2 > rod.x1 && rod.y2 > rod.y1);
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+
   void getClipPreferences(OFX::ClipPreferencesSetter& prefs) override {
     OFX::PixelComponentEnum srcComp = srcClip_->getPixelComponents();
     if (srcComp == OFX::ePixelComponentRGB) {
@@ -556,15 +566,16 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
     const int winH = win.y2 - win.y1;
     if (winW <= 0 || winH <= 0) return;
 
-    const OfxRectI rod = rectDToI(srcClip_->getRegionOfDefinition(args.time));
-    const int frameW = rod.x2 - rod.x1;
-    const int frameH = rod.y2 - rod.y1;
-    if (frameW <= 0 || frameH <= 0) return;
-
     const double scaleX = (args.renderScale.x > 1e-6) ? args.renderScale.x : 1.0;
     const double scaleY = (args.renderScale.y > 1e-6) ? args.renderScale.y : 1.0;
     const double invScaleX = 1.0 / scaleX;
     const double invScaleY = 1.0 / scaleY;
+
+    OfxRectI rod{0, 0, 0, 0};
+    if (!safeGetSourceRod(args.time, args.time, src.get(), scaleX, scaleY, rod)) return;
+    const int frameW = rod.x2 - rod.x1;
+    const int frameH = rod.y2 - rod.y1;
+    if (frameW <= 0 || frameH <= 0) return;
 
     const OfxRectI srcBounds = src->getBounds();
     const int srcComps = (src->getPixelComponents() == OFX::ePixelComponentRGB) ? 3 : 4;
@@ -932,9 +943,56 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
   // srcClip_->getFrameRange() in Resolve/Fusion returns the full source media range (or exclusive
   // end frame) which extends past the Fusion comp's deliverable range! Intersect with timeline
   // bounds (or output clip range) so Process / Purge / Save never request undeliverable frames.
+  bool safeGetSourceRod(
+      double t,
+      double fallbackTime,
+      const OFX::Image* fetchedImg,
+      double scaleX,
+      double scaleY,
+      OfxRectI& outRod) const {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    auto tryTime = [&](double qTime) -> bool {
+      try {
+        OfxRectI r = rectDToI(srcClip_->getRegionOfDefinition(qTime));
+        if (r.x2 > r.x1 && r.y2 > r.y1) {
+          outRod = r;
+          return true;
+        }
+      } catch (const std::exception&) {
+      }
+      return false;
+    };
+    if (tryTime(t)) return true;
+    if (fallbackTime != t && tryTime(fallbackTime)) return true;
+    auto fromBounds = [&](const OfxRectI& b) -> bool {
+      if (b.x2 <= b.x1 || b.y2 <= b.y1) return false;
+      const double sx = (scaleX > 1e-6) ? scaleX : 1.0;
+      const double sy = (scaleY > 1e-6) ? scaleY : 1.0;
+      outRod.x1 = static_cast<int>(std::floor(b.x1 / sx));
+      outRod.y1 = static_cast<int>(std::floor(b.y1 / sy));
+      outRod.x2 = static_cast<int>(std::ceil(b.x2 / sx));
+      outRod.y2 = static_cast<int>(std::ceil(b.y2 / sy));
+      return (outRod.x2 > outRod.x1 && outRod.y2 > outRod.y1);
+    };
+    if (fetchedImg && fromBounds(fetchedImg->getBounds())) return true;
+    for (double qTime : {t, fallbackTime}) {
+      try {
+        std::unique_ptr<OFX::Image> probe(srcClip_->fetchImage(qTime));
+        if (probe && fromBounds(probe->getBounds())) return true;
+      } catch (const std::exception&) {
+      }
+    }
+    return false;
+  }
+
   bool compRange(int& first, int& last) {
     if (!srcClip_ || !srcClip_->isConnected()) return false;
-    const OfxRangeD r = srcClip_->getFrameRange();
+    OfxRangeD r{0.0, -1.0};
+    try {
+      r = srcClip_->getFrameRange();
+    } catch (const std::exception&) {
+      r = {0.0, -1.0};
+    }
     first = static_cast<int>(std::llround(r.min));
     last = static_cast<int>(std::llround(r.max));
     double t1 = 0.0, t2 = 0.0;
@@ -1042,15 +1100,26 @@ class LtxSdr2HdrEffect : public OFX::ImageEffect {
     // Defensive Resolve/Fusion boundary probe: some clips report exclusive end frame (e.g. max=271
     // for frames 0..270). Trim a single undeliverable boundary frame cleanly instead of failing!
     if (last > first) {
-      std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
-      if (!probeLast) {
-        std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
-        if (probePrev) --last;
+      try {
+        std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
+        if (!probeLast) {
+          std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+          if (probePrev) --last;
+        }
+      } catch (const std::exception&) {
+        try {
+          std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+          if (probePrev) --last;
+        } catch (const std::exception&) {}
       }
     }
     const int totalFrames = last - first + 1;
 
-    const OfxRectI rod = rectDToI(srcClip_->getRegionOfDefinition(first));
+    OfxRectI rod{0, 0, 0, 0};
+    if (!safeGetSourceRod(first, currentTime, nullptr, 1.0, 1.0, rod)) {
+      pStatus_->setValue("Source clip has invalid dimensions (upstream node returned no image).");
+      return;
+    }
     const int W = rod.x2 - rod.x1;
     const int H = rod.y2 - rod.y1;
     if (W <= 0 || H <= 0) {

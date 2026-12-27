@@ -566,8 +566,12 @@ int runServer(const ServerOptions& opts) {
   // Allowed roots for socket-supplied LoRA / embeddings paths (strict security containment!)
   std::vector<std::string> allowed_lora_roots = {active_cfg.model_dir + "/loras"};
   std::vector<std::string> allowed_emb_roots = {active_cfg.model_dir + "/embeddings", active_cfg.model_dir};
+  if (!active_cfg.staging_dir.empty()) {
+    allowed_emb_roots.push_back(active_cfg.staging_dir);
+  }
   if (const char* home = std::getenv("HOME"); home && *home) {
     allowed_emb_roots.push_back(std::string(home) + "/.cache/ltx-alphagen/mattes");
+    allowed_emb_roots.push_back(std::string(home) + "/.cache/ltx-vfx-suite/prompt-cache");
   }
 
   auto last_activity = std::chrono::steady_clock::now();
@@ -666,10 +670,15 @@ int runServer(const ServerOptions& opts) {
             if (!req_lora.empty() && !isSafeModelFilePath(req_lora, allowed_lora_roots)) {
               throw std::invalid_argument("rejected unsafe lora_path outside model_dir/loras: " + req_lora);
             }
-            const std::string req_emb = req_json.getString("embeddings_path", "");
-            if (!req_emb.empty() && !isSafeModelFilePath(req_emb, allowed_emb_roots)) {
-              throw std::invalid_argument("rejected unsafe embeddings_path outside model_dir/embeddings: " + req_emb);
+            const std::string req_emb_raw = req_json.getString("embeddings_path", "");
+            if (!req_emb_raw.empty() && !isSafeModelFilePath(req_emb_raw, allowed_emb_roots)) {
+              throw std::invalid_argument("rejected unsafe embeddings_path outside allowed roots: " + req_emb_raw);
             }
+            // Preserve explicit CLI --embeddings override when job request omits embeddings_path for the same task!
+            const std::string req_emb =
+                (!req_emb_raw.empty())
+                    ? req_emb_raw
+                    : ((req_task == engine->config().task) ? engine->config().embeddings_path : "");
             double req_str_d = req_json.getDouble("lora_strength", static_cast<double>(active_cfg.lora_strength));
             if (!std::isfinite(req_str_d) || req_str_d < 0.0 || req_str_d > 5.0) {
               throw std::invalid_argument("lora_strength out of range [0, 5]");

@@ -127,6 +127,7 @@ constexpr const char* kPWipePos = "wipePosition";
 constexpr const char* kPPreserveLuma = "preserveLuma";       // Colorization (render-time)
 constexpr const char* kPSaturation = "colorSaturation";      // Colorization (render-time)
 constexpr const char* kPForceGray = "forceGrayscaleInput";   // Colorization (process-time)
+constexpr const char* kPColorPrompt = "colorPrompt";         // Colorization (optional scene color hint, process-time)
 
 constexpr const char* kPMaskSource = "maskSource";           // Clean-Plate (process-time)
 constexpr const char* kPMaskExpand = "maskExpandPx";         // Clean-Plate (process-time + render-time)
@@ -619,7 +620,7 @@ class VfxRenderProcessor : public OFX::MultiThread::Processor {
 
     for (int r = startRow; r < endRow; ++r) {
       const int y = y0 + r;
-      const double canonY = static_cast<double>(y) / std::max(renderScaleY, 1e-4);
+      const double canonY = (static_cast<double>(y) + 0.5) / std::max(renderScaleY, 1e-4);
       const int fy = std::max(0, std::min(fullH - 1, fullH - 1 - static_cast<int>(std::floor(canonY - rod.y1))));
 
       for (int x = renderWin.x1; x < renderWin.x2; ++x) {
@@ -638,7 +639,7 @@ class VfxRenderProcessor : public OFX::MultiThread::Processor {
           outG = sg * (1.0f - 0.55f * mv) + 0.15f * (0.55f * mv);
           outB = sbVal * (1.0f - 0.55f * mv) + 0.10f * (0.55f * mv);
         } else if (hasCache) {
-          const double canonX = static_cast<double>(x) / std::max(renderScaleX, 1e-4);
+          const double canonX = (static_cast<double>(x) + 0.5) / std::max(renderScaleX, 1e-4);
           const int fx = std::max(0, std::min(fullW - 1, static_cast<int>(std::floor(canonX - rod.x1))));
           const size_t cidx = (static_cast<size_t>(fy) * fullW + fx) * 3;
           float ar = (*cachedRgb)[cidx + 0];
@@ -711,6 +712,7 @@ class VfxSuitePlugin : public OFX::ImageEffect {
       pPreserveLuma_ = fetchDoubleParam(kPPreserveLuma);
       pSaturation_ = fetchDoubleParam(kPSaturation);
       pForceGray_ = fetchBooleanParam(kPForceGray);
+      pColorPrompt_ = fetchStringParam(kPColorPrompt);
     }
     if (task_ == VfxTaskId::CleanPlate) {
       pMaskSource_ = fetchChoiceParam(kPMaskSource);
@@ -763,6 +765,16 @@ class VfxSuitePlugin : public OFX::ImageEffect {
       pCacheDir_->setValue(vfxCacheSettings(cfg).root);
     }
     pCacheLimit_->setValue(vfxCacheSettings(cfg).capGB);
+  }
+
+  bool getRegionOfDefinition(const OFX::RegionOfDefinitionArguments& args, OfxRectD& rod) override {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    try {
+      rod = srcClip_->getRegionOfDefinition(args.time);
+      return (rod.x2 > rod.x1 && rod.y2 > rod.y1);
+    } catch (const std::exception&) {
+      return false;
+    }
   }
 
   void getClipPreferences(OFX::ClipPreferencesSetter& clipPreferences) override {
@@ -822,7 +834,10 @@ class VfxSuitePlugin : public OFX::ImageEffect {
     }
 
     const int frame = static_cast<int>(std::llround(args.time));
-    const OfxRectI rod = rectDToI(srcClip_->getRegionOfDefinition(args.time));
+    OfxRectI rod{0, 0, 0, 0};
+    if (!safeGetSourceRod(args.time, args.time, src.get(), args.renderScale.x, args.renderScale.y, rod)) {
+      return;
+    }
     const int fullW = rod.x2 - rod.x1;
     const int fullH = rod.y2 - rod.y1;
     if (fullW <= 0 || fullH <= 0) return;
@@ -1152,8 +1167,11 @@ class VfxSuitePlugin : public OFX::ImageEffect {
         << sbuf << "|" << seed;
     if (task_ == VfxTaskId::Colorization) {
       bool fg = false;
+      std::string cp;
       pForceGray_->getValue(fg);
+      if (pColorPrompt_) pColorPrompt_->getValue(cp);
       oss << "|gray=" << (fg ? 1 : 0);
+      if (!cp.empty()) oss << "|cp=" << cp;
     } else if (task_ == VfxTaskId::CleanPlate) {
       int ms = 0, me = 16;
       pMaskSource_->getValue(ms);
@@ -1203,9 +1221,58 @@ class VfxSuitePlugin : public OFX::ImageEffect {
     pRefreshTick_->setValue(tick + 1);
   }
 
+  bool safeGetSourceRod(
+      double t,
+      double fallbackTime,
+      const OFX::Image* fetchedImg,
+      double scaleX,
+      double scaleY,
+      OfxRectI& outRod) const {
+    if (!srcClip_ || !srcClip_->isConnected()) return false;
+    auto tryTime = [&](double qTime) -> bool {
+      try {
+        OfxRectI r = rectDToI(srcClip_->getRegionOfDefinition(qTime));
+        if (r.x2 > r.x1 && r.y2 > r.y1) {
+          outRod = r;
+          return true;
+        }
+      } catch (const std::exception&) {
+      }
+      return false;
+    };
+    if (tryTime(t)) return true;
+    if (fallbackTime != t && tryTime(fallbackTime)) return true;
+    auto fromBounds = [&](const OfxRectI& b) -> bool {
+      if (b.x2 <= b.x1 || b.y2 <= b.y1) return false;
+      const double sx = (scaleX > 1e-6) ? scaleX : 1.0;
+      const double sy = (scaleY > 1e-6) ? scaleY : 1.0;
+      outRod.x1 = static_cast<int>(std::floor(b.x1 / sx));
+      outRod.y1 = static_cast<int>(std::floor(b.y1 / sy));
+      outRod.x2 = static_cast<int>(std::ceil(b.x2 / sx));
+      outRod.y2 = static_cast<int>(std::ceil(b.y2 / sy));
+      return (outRod.x2 > outRod.x1 && outRod.y2 > outRod.y1);
+    };
+    if (fetchedImg && fromBounds(fetchedImg->getBounds())) return true;
+    // Last-resort fetch at t or fallbackTime (handles chained OFX nodes like LTXRestore -> LTXRefineDetails
+    // whose upstream clipGetRegionOfDefinition returned kOfxStatFailed before first evaluation!)
+    for (double qTime : {t, fallbackTime}) {
+      try {
+        std::unique_ptr<OFX::Image> probe(srcClip_->fetchImage(qTime));
+        if (probe && fromBounds(probe->getBounds())) return true;
+      } catch (const std::exception&) {
+      }
+    }
+    return false;
+  }
+
   bool compRange(int& first, int& last) {
     if (!srcClip_ || !srcClip_->isConnected()) return false;
-    const OfxRangeD r = srcClip_->getFrameRange();
+    OfxRangeD r{0.0, -1.0};
+    try {
+      r = srcClip_->getFrameRange();
+    } catch (const std::exception&) {
+      r = {0.0, -1.0};
+    }
     first = static_cast<int>(std::llround(r.min));
     last = static_cast<int>(std::llround(r.max));
     double t1 = 0.0, t2 = 0.0;
@@ -1304,10 +1371,17 @@ class VfxSuitePlugin : public OFX::ImageEffect {
     }
     if (last < first) first = last = static_cast<int>(std::llround(currentTime));
     if (last > first) {
-      std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
-      if (!probeLast) {
-        std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
-        if (probePrev) --last;
+      try {
+        std::unique_ptr<OFX::Image> probeLast(srcClip_->fetchImage(last));
+        if (!probeLast) {
+          std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+          if (probePrev) --last;
+        }
+      } catch (const std::exception&) {
+        try {
+          std::unique_ptr<OFX::Image> probePrev(srcClip_->fetchImage(last - 1));
+          if (probePrev) --last;
+        } catch (const std::exception&) {}
       }
     }
     const int totalFrames = last - first + 1;
@@ -1340,7 +1414,11 @@ class VfxSuitePlugin : public OFX::ImageEffect {
       return;
     }
 
-    const OfxRectI rod = rectDToI(srcClip_->getRegionOfDefinition(first));
+    OfxRectI rod{0, 0, 0, 0};
+    if (!safeGetSourceRod(first, currentTime, nullptr, 1.0, 1.0, rod)) {
+      pStatus_->setValue("Source clip has invalid dimensions (upstream node returned no image).");
+      return;
+    }
     const int W = rod.x2 - rod.x1;
     const int H = rod.y2 - rod.y1;
     if (W <= 0 || H <= 0) {
@@ -1350,6 +1428,7 @@ class VfxSuitePlugin : public OFX::ImageEffect {
 
     int qMode = 0, wScale = 0, vaePrec = 0, chunkChoice = 0, loraMode = 0, seed = 42;
     bool unload = true, forceGray = false;
+    std::string colorPrompt;
     double cacheCapGB = 100.0, loraStr = 1.0;
     int maskSrcMode = 0, maskExpand = 16;
     pQuality_->getValue(qMode);
@@ -1361,7 +1440,10 @@ class VfxSuitePlugin : public OFX::ImageEffect {
     pSeed_->getValue(seed);
     pUnload_->getValue(unload);
     pCacheLimit_->getValue(cacheCapGB);
-    if (task_ == VfxTaskId::Colorization) pForceGray_->getValue(forceGray);
+    if (task_ == VfxTaskId::Colorization) {
+      pForceGray_->getValue(forceGray);
+      if (pColorPrompt_) pColorPrompt_->getValue(colorPrompt);
+    }
     if (task_ == VfxTaskId::CleanPlate) {
       pMaskSource_->getValue(maskSrcMode);
       pMaskExpand_->getValue(maskExpand);
@@ -1594,6 +1676,7 @@ class VfxSuitePlugin : public OFX::ImageEffect {
          << "  \"lora_mode\": \"" << kLoraModeKeys[std::max(0, std::min(1, loraMode))] << "\",\n"
          << "  \"lora_strength\": " << loraStr << ",\n"
          << "  \"force_grayscale\": " << (forceGray ? "true" : "false") << ",\n"
+         << "  \"user_prompt\": \"" << vfxJsonEscape(colorPrompt) << "\",\n"
          << "  \"clean_plate_use_mask\": " << (effectiveCpUseMask ? "true" : "false") << ",\n"
          << "  \"clean_plate_mask_expand\": " << maskExpand << ",\n"
          << "  \"unload\": " << (unload ? "true" : "false") << ",\n"
@@ -1700,6 +1783,7 @@ class VfxSuitePlugin : public OFX::ImageEffect {
   OFX::DoubleParam* pPreserveLuma_ = nullptr;
   OFX::DoubleParam* pSaturation_ = nullptr;
   OFX::BooleanParam* pForceGray_ = nullptr;
+  OFX::StringParam* pColorPrompt_ = nullptr;
 
   OFX::ChoiceParam* pMaskSource_ = nullptr;
   OFX::IntParam* pMaskExpand_ = nullptr;
@@ -1863,6 +1947,15 @@ class VfxTaskFactory : public OFX::PluginFactoryHelper<VfxTaskFactory<Task>> {
       fg->setLabel("Force Grayscale Input");
       fg->setDefault(false);
       fg->setParent(*grp);
+
+      auto* cp = desc.defineStringParam(kPColorPrompt);
+      cp->setLabel("Color Hint (Optional)");
+      cp->setHint("Optional short color hint (e.g. 'warm wood cabinets, golden curtains, blue sofa, green plants'). Leave empty for automatic natural colorization.");
+      cp->setStringType(OFX::eStringTypeSingleLine);
+      cp->setDefault("");
+      cp->setAnimates(false);
+      cp->setEvaluateOnChange(false);
+      cp->setParent(*grp);
 
       page->addChild(*grp);
     }

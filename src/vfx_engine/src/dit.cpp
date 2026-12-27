@@ -321,6 +321,7 @@ mx::array VfxVideoDit::forwardVelocity(
     const mx::array& target_tokens,
     const mx::array& ref_tokens,
     float sigma,
+    int tokens_per_frame,
     const mx::array& video_text_bf16,
     const mx::array& cos_tgt,
     const mx::array& sin_tgt,
@@ -333,8 +334,8 @@ mx::array VfxVideoDit::forwardVelocity(
   }
   const int n_target = target_tokens.shape(0);
   const int n_ref = ref_tokens.shape(0);
-  if (n_target <= 0 || n_ref <= 0) {
-    throw std::invalid_argument("VfxVideoDit::forwardVelocity requires positive target and ref token counts");
+  if (n_target <= 0 || n_ref <= 0 || tokens_per_frame <= 0 || tokens_per_frame > n_target) {
+    throw std::invalid_argument("VfxVideoDit::forwardVelocity requires valid target, ref, and tokens_per_frame counts");
   }
   const int n_total = n_target + n_ref;
   const int eval_every = (n_total > 32000) ? 1 : ((n_total > 16000) ? 2 : 6);
@@ -342,6 +343,15 @@ mx::array VfxVideoDit::forwardVelocity(
   mx::array x_in = mx::concatenate(
       {mx::astype(target_tokens, mx::bfloat16), mx::astype(ref_tokens, mx::bfloat16)}, 0);
   mx::array hidden = weights_.patchify_proj.forward(x_in, true);
+
+  // LTX-2.5 keyframes_abs_pos_embedding: added ONLY to target's first latent frame [0, lh*lw),
+  // matching ltx-core-mlx first_latent_frame_keyframes_mask, LTXAlphaGen, and LTXSDR2HDR!
+  {
+    mx::array first_frame = mx::slice(hidden, {0, 0}, {tokens_per_frame, 4096});
+    mx::array rest = mx::slice(hidden, {tokens_per_frame, 0}, {n_total, 4096});
+    first_frame = mx::add(first_frame, weights_.keyframes_abs_pos_embedding);
+    hidden = mx::concatenate({first_frame, rest}, 0);
+  }
 
   // Mode 0 = sigma (target), Mode 1 = 0.0 (reference), computed strictly in FP32
   const float two_ts[2] = {sigma * 1000.0f, 0.0f};
@@ -533,7 +543,7 @@ std::pair<mx::array, bool> VfxVideoDit::denoise(
       const float sigma = sigmas[i];
       const float sigma_next = sigmas[i + 1];
       mx::array vel = forwardVelocity(
-          target, ref_tokens, sigma, text_bf16, cos_tgt, sin_tgt, cos_ref, sin_ref, nullptr, attn1_key_bias);
+          target, ref_tokens, sigma, lh * lw, text_bf16, cos_tgt, sin_tgt, cos_ref, sin_ref, nullptr, attn1_key_bias);
       target = eulerStepUpdate(target, vel, sigma_next - sigma);
 
       // Clean-Plate same-noise Rectified-Flow RePaint strictly gated on sigma_next > 0.35!
@@ -680,7 +690,7 @@ std::pair<mx::array, bool> VfxVideoDit::denoise(
           {n_rtile, 128});
 
       mx::array v_tile = forwardVelocity(
-          t_sub, r_sub, sigma, text_bf16, pt.cos_tgt, pt.sin_tgt, pt.cos_ref, pt.sin_ref,
+          t_sub, r_sub, sigma, th * tw, text_bf16, pt.cos_tgt, pt.sin_tgt, pt.cos_ref, pt.sin_ref,
           &text_kv, pt.attn1_key_bias);
       mx::array v_grid = mx::reshape(mx::astype(v_tile, mx::float32), {1, lf, th, tw, 128});
 

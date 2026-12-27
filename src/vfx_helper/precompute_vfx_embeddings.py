@@ -22,41 +22,49 @@ from pathlib import Path
 VFX_PROMPTS: dict[str, tuple[str, str]] = {
     "restore": (
         "vfx-restore-prompt-emb.safetensors",
-        "High-resolution restoration of footage, sharp focal details, clean natural textures, "
-        "photorealistic clarity, preserving original framing, subject identity, lighting, "
-        "and motion dynamics.",
+        "Restored clean high-resolution photorealistic footage with natural realistic color, "
+        "sharp photographic detail, crisp faces and textures, clean edges, natural subtle grain, "
+        "preserving original framing, subject identity, lighting, and motion dynamics.",
     ),
     "decompression": (
         "vfx-decompression-prompt-emb.safetensors",
-        "ENHANCE QUALITY Clean high-bitrate broadcast master video, removing compression "
-        "blocking, banding, and mosquito noise while preserving exact framing, subject "
-        "identity, textures, and motion.",
+        "Reference shows a real-world scene, heavily compressed with visible macroblocking, "
+        "chroma bleed, and ringing artifacts. Edited shows the same scene restored to high quality "
+        "with sharp detail, clean edges, and no compression artifacts. ENHANCE QUALITY clean "
+        "photorealistic high-bitrate video with sharp natural textures and clean edges. "
+        "Subject identity, framing, and background geometry are identical to the reference; "
+        "only compression artifacts and image quality differ between reference and edited.",
     ),
     "deblur": (
         "vfx-deblur-prompt-emb.safetensors",
-        "DEBLUR Sharp in-focus crisp video footage, removing optical and motion blur, "
-        "recovering natural fine details while preserving exact framing, subject identity, "
-        "lighting, and motion.",
+        "Reference shows a real-world scene, heavily out of focus with soft defocused blur and "
+        "no fine detail. Edited shows the same scene in sharp focus with crisp detail and clean edges. "
+        "DEBLUR crisp in-focus photorealistic video with sharp fine surface textures and clean edges. "
+        "Subject identity, framing, and background geometry are identical to the reference; "
+        "only focus and sharpness differ between reference and edited.",
     ),
     "refinedetails": (
         "vfx-refinedetails-prompt-emb.safetensors",
-        "ENHANCE QUALITY Ultra-sharp native high-resolution photographic detail, crisp fine "
-        "textures, natural subtle film grain, preserving exact subject identity, geometry, "
-        "framing, and lighting.",
+        "sharp photographic detail, crisp natural texture, fine surface detail, clean edges, "
+        "natural film grain, high resolution footage",
     ),
     "colorization": (
         "vfx-colorization-prompt-emb.safetensors",
-        "Reference shows monochrome black and white footage. Edited shows the exact same "
-        "scene with realistic natural colors restored. COLORIZE with natural photorealistic "
-        "lighting, accurate skin tones, realistic environmental colors. Subject identity, "
-        "framing, and background geometry are identical to the reference; only color "
-        "information differs.",
+        "Reference shows a real-world scene rendered in black and white grayscale monochrome. "
+        "Edited shows the same scene with rich vivid natural colors restored. "
+        "COLORIZE the entire scene in full natural color with warm sunlight, natural brown wood, "
+        "green foliage, blue sky, rich colorful fabrics, warm natural skin tones, and realistic "
+        "color saturation across every object, surface, shadow, and highlight. Subject identity, "
+        "framing, and background geometry are identical to the reference; only color information "
+        "differs between reference and edited.",
     ),
     "cleanplate": (
         "vfx-cleanplate-prompt-emb.safetensors",
-        "An empty clean plate background of the exact same location with all foreground "
-        "moving subjects and temporary objects cleanly removed, preserving the original "
-        "static environment, textures, architecture, shadows, lighting, and camera motion.",
+        "An empty clean plate of the exact same location: identical background, environment, "
+        "structures, surfaces, shadows, and lighting as the source video, with no people, no humans, "
+        "no figures, no vehicles, and no body parts such as faces, arms, hands or legs anywhere "
+        "in the frame. No cast shadows or reflections of removed subjects. Static photorealistic "
+        "footage, natural light, high detail.",
     ),
 }
 

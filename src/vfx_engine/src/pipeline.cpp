@@ -266,8 +266,8 @@ ChunkTiming VfxSuiteEngine::processChunk(
   const int ref_s_scale = dit_.weights().lora_meta.reference_downscale_factor;
   const mx::Dtype enc_dtype = (req.vae_precision == VaePrecision::ExactFp32) ? mx::float32 : mx::bfloat16;
 
-  // Apply WorkingScale (Adaptive 1080p / Preview 720p — never upscales smaller inputs!)
-  auto [work_h, work_w] = computeWorkingResolution(orig_h, orig_w, req.working_scale);
+  // Apply WorkingScale + LTX-2.5 training-bucket minimum floor (long_edge >= 960 for real footage)
+  auto [work_h, work_w] = computeEffectiveWorkingResolution(orig_h, orig_w, req.working_scale);
   const bool scaled_working = (work_h != orig_h || work_w != orig_w);
   const SpatialPadInfo spad = computeSpatialPad(work_h, work_w, 32 * std::max(1, ref_s_scale));
 

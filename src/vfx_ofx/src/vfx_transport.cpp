@@ -7,6 +7,8 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,11 +46,18 @@ uint64_t freeBytesAt(const std::string& dir) {
 }
 
 bool writeAll(int fd, const void* data, size_t len) {
+  // macOS Darwin ::write() fails with EINVAL if count >= INT_MAX (2 GiB); chunk at 64 MiB.
+  constexpr size_t kMaxIoChunk = 64ULL * 1024ULL * 1024ULL;
   const uint8_t* p = static_cast<const uint8_t*>(data);
   size_t done = 0;
   while (done < len) {
-    ssize_t n = ::write(fd, p + done, len - done);
-    if (n <= 0) return false;
+    const size_t chunk = std::min(len - done, kMaxIoChunk);
+    ssize_t n = ::write(fd, p + done, chunk);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
     done += static_cast<size_t>(n);
   }
   return true;

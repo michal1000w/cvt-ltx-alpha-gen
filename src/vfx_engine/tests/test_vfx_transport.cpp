@@ -48,6 +48,16 @@ int main() {
   auto [wh720, ww720] = computeWorkingResolution(720, 1280, WorkingScale::Adaptive1080);
   check(wh720 == 720 && ww720 == 1280, "Adaptive1080 never upscales 720p");
 
+  // Minimum LTX-2.5 training-bucket floor prevents edge wobble on sub-bucket inputs (e.g. 262x147, 720x405)
+  auto [eh_tiny, ew_tiny] = computeEffectiveWorkingResolution(147, 262, WorkingScale::Native);
+  check(ew_tiny == 960 && eh_tiny == 540, "262x147 upscales internally to 960x540 training bucket");
+  auto [eh_720, ew_720] = computeEffectiveWorkingResolution(405, 720, WorkingScale::Native);
+  check(ew_720 == 960 && eh_720 == 540, "720x405 upscales internally to 960x540 training bucket");
+  auto [eh_1080, ew_1080] = computeEffectiveWorkingResolution(1080, 1920, WorkingScale::Native);
+  check(ew_1080 == 1920 && eh_1080 == 1080, "1920x1080 stays native 1:1");
+  auto [eh_ut, ew_ut] = computeEffectiveWorkingResolution(64, 64, WorkingScale::Native);
+  check(ew_ut == 64 && eh_ut == 64, "tiny <128px synthetic unit test stays 64x64");
+
   // 2. isSafeStagedPath containment & symlink checks
   std::string good_in = (tmp / "ltxvfx_in_001.bin").string();
   check(isSafeStagedPath(good_in, tmp.string(), true), "valid ltxvfx_ path accepted");

@@ -13,6 +13,7 @@ zero-weight for subsequent chunks), writes 3-ch FP16 `.vfxf` frames atomically, 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import queue
@@ -404,6 +405,64 @@ class ResidentVfxChannel:
         return f"ltxvfx_engine (pid {self.server_pid}) ended unexpectedly{how}; see run/vfx-engine.out"
 
 
+def resolve_custom_prompt_embedding(
+    task: str,
+    user_prompt: str,
+    model_dir: str,
+    cache_root: str,
+    tracker: Tracker,
+) -> str:
+    """Expand & cache an optional short user prompt via local Gemma-4 12B (used by Colorization / FX)."""
+    clean = " ".join((user_prompt or "").strip().split())
+    if not clean:
+        return ""
+    if task == "colorization":
+        full_prompt = (
+            "Reference shows a real-world scene rendered in black and white grayscale monochrome. "
+            "Edited shows the same scene with rich vivid natural colors restored. "
+            f"COLORIZE {clean}, with realistic natural lighting, accurate skin tones, and vivid natural color "
+            "saturation across every object and surface. Subject identity, framing, and background geometry "
+            "are identical to the reference; only color information differs between reference and edited."
+        )
+    else:
+        full_prompt = clean
+
+    digest = hashlib.sha256(f"{task}|{full_prompt}".encode("utf-8")).hexdigest()[:16]
+    prompt_dir = os.path.join(cache_root, "prompt-cache")
+    os.makedirs(prompt_dir, mode=0o700, exist_ok=True)
+    out_path = os.path.join(prompt_dir, f"prompt_{task}_{digest}.safetensors")
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 1024:
+        return out_path
+
+    # Encode once with local Gemma-4 12B inside ltx2-mlx venv
+    venv_py = os.path.join(model_dir, "runtime", "ltx2-mlx", ".venv", "bin", "python")
+    py_exe = venv_py if os.path.isfile(venv_py) else sys.executable
+    tracker.note("Encoding color prompt with Gemma-4")
+    log.info(f"encoding custom {task} prompt -> {os.path.basename(out_path)}")
+    code = (
+        "import os, sys, gc, mlx.core as mx\n"
+        "os.environ['LTX2_GEMMA_MAX_LENGTH'] = '1024'\n"
+        "from ltx_pipelines_mlx.utils.blocks import PromptEncoder\n"
+        "model_dir, out_p, prompt = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "enc = PromptEncoder(model_dir)\n"
+        "try:\n"
+        "    ve, ae = enc(prompt)\n"
+        "    mx.eval(ve, ae)\n"
+        "    tmp = out_p + f'.{os.getpid()}.tmp.safetensors'\n"
+        "    mx.save_safetensors(tmp, {'video_encoding': ve, 'audio_encoding': ae}, metadata={'prompt': prompt})\n"
+        "    os.chmod(tmp, 0o600)\n"
+        "    os.replace(tmp, out_p)\n"
+        "finally:\n"
+        "    enc.free(); gc.collect(); mx.clear_cache()\n"
+    )
+    r = subprocess.run([py_exe, "-I", "-B", "-c", code, model_dir, out_path, full_prompt],
+                       capture_output=True, text=True, timeout=180)
+    if r.returncode != 0 or not os.path.isfile(out_path):
+        log.error(f"custom prompt encoding failed (falling back to default embedding): {r.stderr[-400:]}")
+        return ""
+    return out_path
+
+
 def build_engine_request(m: dict, out_prefix: str, staging: str, holds: list[int]) -> dict:
     """Build JSON request strictly matching src/vfx_engine/src/server.cpp contract."""
     req = {
@@ -535,6 +594,12 @@ def main() -> int:
         use_engine = bool(engine_bin and os.path.isfile(engine_bin) and os.access(engine_bin, os.X_OK))
         try:
             if use_engine:
+                if not m.get("embeddings_path") and m.get("user_prompt"):
+                    custom_emb = resolve_custom_prompt_embedding(
+                        task, m.get("user_prompt", ""), m["model_dir"], root, tracker
+                    )
+                    if custom_emb:
+                        m["embeddings_path"] = custom_emb
                 request = build_engine_request(m, out_prefix, staging, holds)
                 channel = ResidentVfxChannel(m, request, staging, progress, tracker)
             else:

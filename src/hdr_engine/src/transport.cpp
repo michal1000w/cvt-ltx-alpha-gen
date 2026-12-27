@@ -29,10 +29,13 @@ std::string basenameOf(const std::string& p) {
 }
 
 bool readExact(int fd, void* dst, size_t nbytes) {
+  // macOS Darwin ::read() fails with EINVAL if count >= INT_MAX (2 GiB); chunk at 64 MiB.
+  constexpr size_t kMaxIoChunk = 64ULL * 1024ULL * 1024ULL;
   char* p = static_cast<char*>(dst);
   size_t rem = nbytes;
   while (rem > 0) {
-    ssize_t r = ::read(fd, p, rem);
+    const size_t chunk = std::min(rem, kMaxIoChunk);
+    ssize_t r = ::read(fd, p, chunk);
     if (r < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -45,10 +48,13 @@ bool readExact(int fd, void* dst, size_t nbytes) {
 }
 
 bool writeExact(int fd, const void* src, size_t nbytes) {
+  // macOS Darwin ::write() fails with EINVAL if count >= INT_MAX (2 GiB); chunk at 64 MiB.
+  constexpr size_t kMaxIoChunk = 64ULL * 1024ULL * 1024ULL;
   const char* p = static_cast<const char*>(src);
   size_t rem = nbytes;
   while (rem > 0) {
-    ssize_t w = ::write(fd, p, rem);
+    const size_t chunk = std::min(rem, kMaxIoChunk);
+    ssize_t w = ::write(fd, p, chunk);
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
