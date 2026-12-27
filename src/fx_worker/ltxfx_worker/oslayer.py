@@ -2,15 +2,131 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
 import secrets
 import signal
+import subprocess
 import time
 from pathlib import Path
 
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+
+
+class ProgressWindow:
+    """Native macOS floating progress bar with Cancel button (exit code 1 = explicit Cancel)."""
+
+    def __init__(self, title: str, width: int = 540, enabled: bool = True) -> None:
+        self.proc = None
+        helper = _mac_progress_helper() if enabled else ""
+        if helper:
+            try:
+                self.proc = subprocess.Popen(
+                    [helper, title, str(width)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                )
+            except OSError:
+                self.proc = None
+
+    @property
+    def shown(self) -> bool:
+        return self.proc is not None
+
+    def cancelled(self) -> bool:
+        return bool(self.proc) and self.proc.poll() == 1
+
+    def show(self, frac: float, text: str) -> None:
+        if not self.proc or self.proc.poll() is not None or not self.proc.stdin:
+            return
+        pct = max(0, min(99, int(frac * 100)))
+        safe_text = str(text).replace("\r", " ").replace("\n", " ")
+        try:
+            self.proc.stdin.write(f"# {safe_text}\n{pct}\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    def close(self, wait: float = 3.0) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.write("100\n")
+                    self.proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            if wait:
+                try:
+                    self.proc.wait(timeout=wait)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+
+def _mac_progress_helper() -> str:
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_progress.swift")
+    if not os.path.isfile(src):
+        return ""
+    tmp = ""
+    try:
+        with open(src, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:12]
+        exe = os.path.expanduser(f"~/.cache/ltx-fx/bin/ltxfx_progress-{digest}")
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+        os.makedirs(os.path.dirname(exe), mode=0o700, exist_ok=True)
+        tmp = f"{exe}.{os.getpid()}.tmp"
+        r = subprocess.run(
+            ["/usr/bin/xcrun", "swiftc", "-O", "-o", tmp, src],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if r.returncode != 0:
+            return ""
+        os.replace(tmp, exe)
+        tmp = ""
+        return exe
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def show_dialog(kind: str, title: str, text: str, enabled: bool = True) -> None:
+    if not enabled or os.path.exists(os.path.expanduser("~/.ltxfx-no-dialogs")):
+        return
+    icon = "stop" if kind == "error" else "note"
+    try:
+        subprocess.Popen(
+            [
+                "/usr/bin/osascript",
+                "-e", "on run argv",
+                "-e",
+                f'display dialog (item 2 of argv) with title (item 1 of argv) '
+                f'buttons {{"OK"}} default button "OK" with icon {icon}',
+                "-e", "end run",
+                title,
+                text,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
 
 
 def is_valid_hex_id(value: str) -> bool:

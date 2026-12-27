@@ -9,11 +9,16 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -154,6 +159,7 @@ const char* const kVaePrecKeys[] = {"auto", "fp32"};
 // Parameter IDs
 constexpr const char* kPPrompt = "fxPrompt";
 constexpr const char* kPAutoEnhance = "autoEnhancePrompt";
+constexpr const char* kPEnhancePrompt = "enhancePrompt";
 constexpr const char* kPEnhancedPrompt = "enhancedPrompt";
 constexpr const char* kPFxMode = "fxMode";
 constexpr const char* kPMaskGenMode = "maskGenMode";
@@ -205,6 +211,151 @@ constexpr const char* kPPython = "pythonPath";
 constexpr const char* kPNodeId = "nodeId";
 constexpr const char* kPActiveJobId = "activeJobId";
 constexpr const char* kPRefreshTick = "refreshTick";
+constexpr const char* kPEnhancedSource = "enhancedSourcePrompt";
+
+inline bool isTruthyEnvFlag(const char* name) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return false;
+  std::string s(v);
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return !(s == "0" || s == "false" || s == "no" || s == "off");
+}
+
+inline std::string normalizePromptWs(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  bool in_ws = true;
+  for (unsigned char c : s) {
+    if (std::isspace(c)) {
+      if (!in_ws) { out.push_back(' '); in_ws = true; }
+    } else {
+      out.push_back(static_cast<char>(c));
+      in_ws = false;
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+// Run a short local JSON helper (fx_enhance_cli.py) cleanly via posix_spawn (async-signal-safe,
+// strips Resolve's DYLD_* via cleanEnvironment, CLOEXEC host FDs, NOSIGPIPE, steady_clock deadline).
+bool runLocalJsonHelper(
+    const std::string& py_exe,
+    const std::string& script_path,
+    const std::string& stdin_json,
+    std::string& stdout_out,
+    std::string& err_out,
+    int timeout_ms = 30000) {
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  if (::pipe(in_pipe) != 0) { err_out = "pipe(in) failed"; return false; }
+  if (::pipe(out_pipe) != 0) {
+    ::close(in_pipe[0]); ::close(in_pipe[1]);
+    err_out = "pipe(out) failed";
+    return false;
+  }
+  (void)::fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, in_pipe[0], STDIN_FILENO);
+  posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addclose(&fa, in_pipe[0]);
+  posix_spawn_file_actions_addclose(&fa, in_pipe[1]);
+  posix_spawn_file_actions_addclose(&fa, out_pipe[0]);
+  posix_spawn_file_actions_addclose(&fa, out_pipe[1]);
+
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  short spawn_flags = POSIX_SPAWN_SETPGROUP;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+  spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+  posix_spawnattr_setflags(&attr, spawn_flags);
+  posix_spawnattr_setpgroup(&attr, 0);
+
+  std::vector<std::string> argv_s = {py_exe, "-I", "-B", script_path};
+  std::vector<char*> argv_p;
+  for (auto& s : argv_s) argv_p.push_back(&s[0]);
+  argv_p.push_back(nullptr);
+
+  ltxag::Env env_s = ltxag::cleanEnvironment({
+      "HF_HUB_OFFLINE=1",
+      "TRANSFORMERS_OFFLINE=1",
+      "TOKENIZERS_PARALLELISM=false",
+  });
+  std::vector<char*> env_p;
+  for (auto& s : env_s) env_p.push_back(&s[0]);
+  env_p.push_back(nullptr);
+
+  pid_t pid = -1;
+  int rc = ::posix_spawn(&pid, py_exe.c_str(), &fa, &attr, argv_p.data(), env_p.data());
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&attr);
+  ::close(in_pipe[0]);
+  ::close(out_pipe[1]);
+
+  if (rc != 0) {
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    err_out = "posix_spawn failed: " + std::string(std::strerror(rc));
+    return false;
+  }
+
+  (void)writeExactFd(in_pipe[1], stdin_json.data(), stdin_json.size());
+  ::close(in_pipe[1]);
+
+  int flags = ::fcntl(out_pipe[0], F_GETFL, 0);
+  if (flags >= 0) ::fcntl(out_pipe[0], F_SETFL, flags | O_NONBLOCK);
+
+  stdout_out.clear();
+  char buf[4096];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool eof = false;
+  while (!eof) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    pollfd pfd{out_pipe[0], POLLIN, 0};
+    int r = ::poll(&pfd, 1, std::max(1, std::min(100, rem)));
+    if (r > 0) {
+      while (true) {
+        ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+        if (n > 0) {
+          if (stdout_out.size() < 256 * 1024) stdout_out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+          eof = true;
+          break;
+        } else {
+          if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+          if (errno == EINTR) continue;
+          eof = true;
+          break;
+        }
+      }
+    } else if (r < 0 && errno != EINTR) {
+      break;
+    }
+  }
+  ::close(out_pipe[0]);
+
+  if (!eof) {
+    ::kill(-pid, SIGKILL);
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    err_out = "Prompt enhancer timed out";
+    return false;
+  }
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    err_out = "Prompt enhancer exited with error";
+    return false;
+  }
+  return true;
+}
 
 inline OfxRectI rectDToI(const OfxRectD& r) {
   return {
@@ -689,6 +840,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pNodeId_ = fetchStringParam(kPNodeId);
     pActiveJobId_ = fetchStringParam(kPActiveJobId);
     pRefreshTick_ = fetchIntParam(kPRefreshTick);
+    pEnhancedSource_ = fetchStringParam(kPEnhancedSource);
 
     // Initialize empty nodeId / modelDir / cacheDir ONCE without ever clobbering saved project values!
     std::string nid;
@@ -856,6 +1008,13 @@ class LtxFxPlugin : public OFX::ImageEffect {
         pModelDir_->getValue(md);
         pCacheDir_->getValue(cd);
         saveFxUserConfig(md, cd);
+      } else if (paramName == kPEnhancedPrompt && args.reason == OFX::eChangeUserEdit) {
+        // Explicit user edit of Enhanced Prompt pins it to the current raw Prompt so edits are respected!
+        std::string raw_p;
+        pPrompt_->getValue(raw_p);
+        pEnhancedSource_->setValue(raw_p);
+      } else if (paramName == kPEnhancePrompt && args.reason == OFX::eChangeUserEdit) {
+        onEnhancePromptClicked(args.time);
       } else if (paramName == kPProcess && args.reason == OFX::eChangeUserEdit) {
         onProcessClicked(args.time);
       } else if (paramName == kPCancel && args.reason == OFX::eChangeUserEdit) {
@@ -1234,9 +1393,24 @@ class LtxFxPlugin : public OFX::ImageEffect {
     return "global_v2v";
   }
 
+  bool hasEffectiveManualEnhancedPrompt(std::string& out_prompt) const {
+    std::string raw_p, enh_p, enh_src;
+    pPrompt_->getValue(raw_p);
+    pEnhancedPrompt_->getValue(enh_p);
+    pEnhancedSource_->getValue(enh_src);
+    const std::string norm_enh = normalizePromptWs(enh_p);
+    const std::string norm_raw = normalizePromptWs(raw_p);
+    if (!norm_enh.empty() && (enh_src == raw_p || norm_raw.empty())) {
+      out_prompt = norm_enh;
+      return true;
+    }
+    return false;
+  }
+
   std::string buildParamSignature(const std::string& resolved_mode) const {
     std::string prompt;
-    pPrompt_->getValue(prompt);
+    bool use_previewed = hasEffectiveManualEnhancedPrompt(prompt);
+    if (!use_previewed) pPrompt_->getValue(prompt);
     bool dummy = false;
 #if LTXAG_DEV_BUILD
     dummy = getBool(pUseDummy_);
@@ -1245,7 +1419,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     os << (dummy ? kDummyVersion : kModelVersion)
        << "|m=" << resolved_mode
        << "|p=" << sha256HexStr(prompt).substr(0, 24)
-       << "|ae=" << (getBool(pAutoEnhance_) ? 1 : 0)
+       << "|ae=" << ((!use_previewed && getBool(pAutoEnhance_)) ? 1 : 0)
        << "|mg=" << getChoice(pMaskGenMode_)
        << "|as=" << static_cast<int>(std::llround(getDbl(pAiStrength_) * 1000.0))
        << "|q=" << getChoice(pQuality_)
@@ -1326,7 +1500,114 @@ class LtxFxPlugin : public OFX::ImageEffect {
     FxJobStatus js = readFxJobStatusJson(cache_dir + "/jobs/" + active_job + ".json");
     if (!js.valid) return;
     if (!js.status.empty()) pStatus_->setValue(js.status);
-    if (!js.enhanced_prompt.empty()) pEnhancedPrompt_->setValue(js.enhanced_prompt);
+    // Only populate Enhanced Prompt from worker when user hasn't pinned/previewed an override
+    // (prevents Refresh Viewer from mutating pEnhancedPrompt_ and invalidating buildParamSignature!)
+    std::string existing_manual;
+    if (!js.enhanced_prompt.empty() && !hasEffectiveManualEnhancedPrompt(existing_manual)) {
+      pEnhancedPrompt_->setValue(js.enhanced_prompt);
+    }
+  }
+
+  void onEnhancePromptClicked(double cur_time) {
+    std::string raw_prompt;
+    pPrompt_->getValue(raw_prompt);
+    bool has_non_ws = false;
+    for (char c : raw_prompt) {
+      if (!std::isspace(static_cast<unsigned char>(c))) { has_non_ws = true; break; }
+    }
+    if (!has_non_ws) {
+      pStatus_->setValue("Type a short idea in Prompt first, then click Enhance / Preview Prompt.");
+      return;
+    }
+
+    std::string model_dir, py_override;
+    pModelDir_->getValue(model_dir);
+    if (model_dir.empty()) model_dir = defaultFxModelDir();
+#if LTXAG_DEV_BUILD
+    pPython_->getValue(py_override);
+#endif
+    const std::string py_exe = resolvePythonExe(model_dir, py_override);
+    const std::string enhance_cli = bundleRootDir() + "/Resources/worker/fx_enhance_cli.py";
+    const std::string resolved_mode = resolveEffectiveFxMode();
+
+    // Fast <2ms scene lighting/warmth telemetry from current frame so the preview matches Process!
+    std::string lighting = "natural cinematic lighting";
+    std::string warmth = "neutral balanced";
+    if (srcClip_ && srcClip_->isConnected()) {
+      try {
+        std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(cur_time));
+        if (img) {
+          const OfxRectI b = img->getBounds();
+          const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+          if (w > 0 && h > 0) {
+            const int sx = std::max(1, w / 32), sy = std::max(1, h / 32);
+            double sum_l = 0.0, sum_r = 0.0, sum_b = 0.0;
+            int cnt = 0;
+            for (int y = b.y1; y < b.y2; y += sy) {
+              for (int x = b.x1; x < b.x2; x += sx) {
+                float r, g, bl, a;
+                readSrcRgbaPixel(img.get(), x, y, r, g, bl, a);
+                sum_l += 0.2126 * clamp01Fx(r) + 0.7152 * clamp01Fx(g) + 0.0722 * clamp01Fx(bl);
+                sum_r += clamp01Fx(r);
+                sum_b += clamp01Fx(bl);
+                ++cnt;
+              }
+            }
+            if (cnt > 0) {
+              double ml = sum_l / cnt;
+              double rb = (sum_r - sum_b) / cnt;
+              lighting = (ml < 0.22) ? "low-key night or moody dim lighting"
+                       : (ml < 0.45) ? "soft overcast or shaded daylight"
+                       : (ml < 0.72) ? "bright natural daylight"
+                                     : "high-key bright sunlight";
+              warmth = (rb > 0.06) ? "warm golden-amber"
+                     : (rb < -0.06) ? "cool blue-cyan"
+                                    : "neutral balanced";
+            }
+          }
+        }
+      } catch (...) {}
+    }
+
+    std::ostringstream req;
+    req.imbue(std::locale::classic());
+    req << "{"
+        << "\"raw_prompt\":\"" << jsonEscapeStr(raw_prompt) << "\","
+        << "\"fx_mode\":\"" << resolved_mode << "\","
+        << "\"enhancer_dir\":\"" << jsonEscapeStr(model_dir + "/prompt-enhancer/Qwen2.5-3B-Instruct-4bit") << "\","
+        << "\"telemetry\":{"
+        << "\"lighting\":\"" << lighting << "\","
+        << "\"warmth\":\"" << warmth << "\","
+        << "\"motion\":\"natural camera motion\","
+        << "\"mask_desc\":\"\""
+        << "}}\n";
+
+    pStatus_->setValue("Enhancing prompt with local LTX-2.5 prompt enhancer...");
+    std::string out_json, helper_err;
+    if (!runLocalJsonHelper(py_exe, enhance_cli, req.str(), out_json, helper_err, 45000)) {
+      pStatus_->setValue("Prompt enhance failed: " + helper_err);
+      return;
+    }
+
+    // Parse last JSON line for enhanced_prompt
+    std::string last_line = out_json;
+    while (!last_line.empty() && (last_line.back() == '\n' || last_line.back() == '\r')) last_line.pop_back();
+    size_t nl = last_line.rfind('\n');
+    if (nl != std::string::npos) last_line = last_line.substr(nl + 1);
+
+    std::string enh;
+    size_t key_pos = last_line.find("\"enhanced_prompt\"");
+    if (key_pos != std::string::npos) {
+      size_t q = last_line.find('"', last_line.find(':', key_pos));
+      if (q != std::string::npos) decodeJsonStringAt(last_line, q, enh, nullptr);
+    }
+    if (enh.empty()) {
+      pStatus_->setValue("Could not parse enhanced prompt output.");
+      return;
+    }
+    pEnhancedPrompt_->setValue(enh);
+    pEnhancedSource_->setValue(raw_prompt);
+    pStatus_->setValue("Enhanced prompt ready! You can review/edit it above, then press Process LTX-FX.");
   }
 
   void onCancelClicked() {
@@ -1346,13 +1627,10 @@ class LtxFxPlugin : public OFX::ImageEffect {
       pStatus_->setValue("Connect a Source video clip first.");
       return;
     }
-    std::string prompt;
+    std::string prompt, manual_enh;
     pPrompt_->getValue(prompt);
-    bool has_non_ws = false;
-    for (char c : prompt) {
-      if (!std::isspace(static_cast<unsigned char>(c))) { has_non_ws = true; break; }
-    }
-    if (!has_non_ws) {
+    const bool has_manual_enh = hasEffectiveManualEnhancedPrompt(manual_enh);
+    if (normalizePromptWs(prompt).empty() && !has_manual_enh) {
       sendMessage(OFX::Message::eMessageError, "", "Enter a short FX prompt first (e.g. 'add glowing blue portal' or 'cyberpunk rainy night').");
       pStatus_->setValue("Prompt required.");
       return;
@@ -1575,6 +1853,12 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const int sm_idx = std::max(0, std::min(3, getChoice(pSampler_)));
     const int vp_idx = std::max(0, std::min(1, getChoice(pVaePrec_)));
 
+    std::string effective_prompt = prompt;
+    bool effective_auto_enhance = getBool(pAutoEnhance_);
+    if (hasEffectiveManualEnhancedPrompt(effective_prompt)) {
+      effective_auto_enhance = false;  // Use the exact previewed / user-edited Enhanced Prompt!
+    }
+
     std::ostringstream js;
     js.imbue(std::locale::classic());
     const double ai_str = std::isfinite(getDbl(pAiStrength_)) ? getDbl(pAiStrength_) : 0.70;
@@ -1591,8 +1875,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
        << "\"host_pid\":" << ::getpid() << ","
        << "\"use_dummy\":" << (use_dummy ? "true" : "false") << ","
        << "\"fx_mode\":\"" << resolved_mode << "\","
-       << "\"prompt\":\"" << jsonEscapeStr(prompt) << "\","
-       << "\"auto_enhance\":" << (getBool(pAutoEnhance_) ? "true" : "false") << ","
+       << "\"prompt\":\"" << jsonEscapeStr(effective_prompt) << "\","
+       << "\"auto_enhance\":" << (effective_auto_enhance ? "true" : "false") << ","
        << "\"full_synth_in_mask\":" << (getChoice(pMaskGenMode_) == 0 ? "true" : "false") << ","
        << "\"edit_strength\":" << ai_str << ","
        << "\"guide_expand_px\":" << getInt(pGuideExpand_) << ","
@@ -1623,8 +1907,10 @@ class LtxFxPlugin : public OFX::ImageEffect {
     }
 
     const std::string py_exe = resolvePythonExe(model_dir, py_override);
+    std::vector<std::string> launch_argv = {py_exe, "-I", "-B", worker_py, cfg_path};
+    if (isTruthyEnvFlag("LTXFX_NO_UI")) launch_argv.push_back("--no-ui");
     std::string launch_err;
-    if (!ltxag::launchDetached({py_exe, "-I", "-B", worker_py, cfg_path}, ltxag::cleanEnvironment(), launch_err)) {
+    if (!ltxag::launchDetached(launch_argv, ltxag::cleanEnvironment(), launch_err)) {
       ::unlink(in_bin.c_str());
       ::unlink(cfg_path.c_str());
       sendMessage(OFX::Message::eMessageError, "", "Failed to start LTX-FX worker: " + launch_err);
@@ -1691,6 +1977,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
   OFX::StringParam* pNodeId_ = nullptr;
   OFX::StringParam* pActiveJobId_ = nullptr;
   OFX::IntParam* pRefreshTick_ = nullptr;
+  OFX::StringParam* pEnhancedSource_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -1789,11 +2076,18 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
       page->addChild(*p);
     }
     {
+      OFX::PushButtonParamDescriptor* p = desc.definePushButtonParam(kPEnhancePrompt);
+      p->setLabel("Enhance / Preview Prompt");
+      p->setHint("Expand your short Prompt now and preview/edit the exact LTX-2.5 description before generating.");
+      p->setParent(*g1);
+      page->addChild(*p);
+    }
+    {
       OFX::StringParamDescriptor* p = desc.defineStringParam(kPEnhancedPrompt);
-      p->setLabel("Enhanced Prompt (Auto)");
+      p->setLabel("Enhanced Prompt (Editable)");
+      p->setHint("Preview or fine-tune the expanded LTX-2.5 prompt before clicking Process LTX-FX.");
       p->setStringType(OFX::eStringTypeMultiLine);
       p->setDefault("");
-      p->setEnabled(false);
       p->setAnimates(false);
       p->setEvaluateOnChange(false);
       p->setParent(*g1);
@@ -1828,7 +2122,8 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
     {
       OFX::StringParamDescriptor* p = desc.defineStringParam(kPStatus);
       p->setLabel("Status");
-      p->setDefault("Ready. Enter a short prompt and click Process LTX-FX.");
+      p->setStringType(OFX::eStringTypeMultiLine);
+      p->setDefault("Ready. Enter a prompt, optionally click Enhance / Preview Prompt, then Process LTX-FX.");
       p->setEnabled(false);
       p->setAnimates(false);
       p->setEvaluateOnChange(false);
@@ -2047,6 +2342,7 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
     };
     addHiddenStr(kPNodeId);
     addHiddenStr(kPActiveJobId);
+    addHiddenStr(kPEnhancedSource);
     {
       OFX::IntParamDescriptor* p = desc.defineIntParam(kPRefreshTick);
       p->setIsSecret(true);

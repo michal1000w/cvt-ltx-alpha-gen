@@ -29,7 +29,7 @@ if str(WORKER_DIR) not in sys.path:
 
 from fx_prompt import analyze_scene_telemetry, resolve_fx_prompt_embedding
 from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_cache, write_cached_fx_frame
-from ltxfx_worker.oslayer import atomic_write_json, is_valid_hex_id, pid_alive
+from ltxfx_worker.oslayer import ProgressWindow, atomic_write_json, is_valid_hex_id, pid_alive, show_dialog
 from ltxfx_worker.transport import (
     clamp_fx_chunk_frames,
     endpoint_exact_cosine_weight,
@@ -46,12 +46,22 @@ def _on_signal(_signum, _frame) -> None:
     _TERMINATED.set()
 
 
+def _mmss(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h, r = divmod(s, 3600)
+    return f"{h}:{r // 60:02d}:{r % 60:02d}" if h else f"{r // 60}:{r % 60:02d}"
+
+
 class JobProgress:
-    def __init__(self, job_json: Path, cancel_path: Path, host_pid: int, log_path: Path):
+    def __init__(self, job_json: Path, cancel_path: Path, host_pid: int, log_path: Path, ui_enabled: bool = True):
         self.job_json = job_json
         self.cancel_path = cancel_path
         self.host_pid = host_pid
         self.log_path = log_path
+        self.ui_enabled = ui_enabled
+        self.t0 = time.monotonic()
+        self.frac = 0.01
+        self.win = ProgressWindow("LTX-FX (LTX-2.5)", width=560, enabled=ui_enabled)
         self.state = {
             "state": "running",
             "status": "Starting LTX-FX...",
@@ -61,6 +71,7 @@ class JobProgress:
             "updated_at": time.time(),
         }
         self._flush()
+        self.win.show(0.01, "Starting LTX-FX...")
 
     def log(self, msg: str) -> None:
         try:
@@ -80,7 +91,7 @@ class JobProgress:
 
     def update(self, *, status: str | None = None, enhanced_prompt: str | None = None,
                done_frames: int | None = None, total_frames: int | None = None,
-               state: str | None = None) -> None:
+               state: str | None = None, frac: float | None = None) -> None:
         if status is not None:
             self.state["status"] = status
         if enhanced_prompt is not None:
@@ -91,10 +102,20 @@ class JobProgress:
             self.state["total_frames"] = total_frames
         if state is not None:
             self.state["state"] = state
+        if frac is not None:
+            self.frac = max(self.frac, min(0.99, frac))
         self._flush()
+        if self.win.shown and state not in ("done", "error", "cancelled"):
+            el = _mmss(time.monotonic() - self.t0)
+            self.win.show(self.frac, f"{self.state['status']} · {el}")
+
+    def close(self) -> None:
+        self.win.close(wait=3.0)
 
     def cancelled(self) -> bool:
         if _TERMINATED.is_set():
+            return True
+        if self.win.cancelled():
             return True
         if self.cancel_path.exists():
             return True
@@ -316,10 +337,12 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    if len(sys.argv) != 2:
-        sys.stderr.write("Usage: fx_job.py <job_config.json>\n")
+    if len(sys.argv) < 2 or len(sys.argv) > 3:
+        sys.stderr.write("Usage: fx_job.py <job_config.json> [--no-ui]\n")
         return 2
 
+    env_no_ui = os.environ.get("LTXFX_NO_UI", "").strip().lower()
+    no_ui = ("--no-ui" in sys.argv[2:]) or (env_no_ui not in ("", "0", "false", "no"))
     cfg_path = Path(sys.argv[1])
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
@@ -345,13 +368,13 @@ def main() -> int:
     pending_marker.parent.mkdir(parents=True, exist_ok=True)
     pending_marker.write_text(str(os.getpid()), encoding="utf-8")
 
-    progress = JobProgress(job_json, cancel_path, host_pid, log_path)
+    progress = JobProgress(job_json, cancel_path, host_pid, log_path, ui_enabled=(not no_ui and not use_dummy))
     out_prefix = staging_dir / f"ltxfx_job_{job_id}_out"
     chunk_files_to_clean: list[Path] = []
 
     try:
         _ver, w, h, n_frames, ch = read_ltxf_header(input_bin)
-        progress.update(total_frames=n_frames, status=f"Analyzing scene ({w}x{h}, {n_frames}f)...")
+        progress.update(total_frames=n_frames, frac=0.03, status=f"Analyzing scene ({w}x{h}, {n_frames}f)...")
         progress.log(f"Job {job_id} start: mode={cfg['fx_mode']} {w}x{h}x{n_frames} ch={ch} dummy={use_dummy}")
 
         fx_mode = str(cfg["fx_mode"])
@@ -395,10 +418,11 @@ def main() -> int:
             worker_dir=WORKER_DIR,
             sock_path=sock_path,
             is_cancelled=progress.cancelled,
-            emit_info=lambda m: (progress.log(m), progress.update(status=m)),
+            emit_info=lambda m: (progress.log(m), progress.update(frac=0.08 if "Enhanc" in m else 0.14, status=m)),
         )
         progress.update(
             enhanced_prompt=final_prompt,
+            frac=0.18,
             status="Prompt cached (0ms); preparing LTX-2.5 engine..." if cache_hit else "Prompt encoded; preparing LTX-2.5 engine...",
         )
         progress.log(f"Enhanced prompt (cache_hit={cache_hit}): {final_prompt}")
@@ -479,7 +503,18 @@ def main() -> int:
                     if kind == "info":
                         progress.log(payload)
                     elif kind == "progress":
-                        progress.update(status=f"LTX-FX {payload}")
+                        # Parse "chunk X/Y step A/B (VRAM Z GB)" for smooth real-time progress bar!
+                        f_est = None
+                        try:
+                            toks = payload.split()
+                            if len(toks) >= 4 and toks[0] == "chunk" and toks[2] == "step":
+                                c_cur, c_tot = (int(v) for v in toks[1].split("/"))
+                                s_cur, s_tot = (int(v) for v in toks[3].split("/"))
+                                chunk_frac = ((c_cur - 1) + (s_cur / max(1, s_tot)) * 0.85) / max(1, c_tot)
+                                f_est = 0.20 + 0.78 * chunk_frac
+                        except Exception:
+                            f_est = None
+                        progress.update(frac=f_est, status=f"LTX-FX {payload}")
                     elif kind == "chunk_done":
                         cparts = payload.split(" ", 1)
                         ci = int(cparts[0])
@@ -504,8 +539,10 @@ def main() -> int:
                             cpath.unlink()
                         except OSError:
                             pass
+                        c_frac = 0.20 + 0.78 * ((ci + 1) / max(1, len(chunks)))
                         progress.update(
                             done_frames=committed_up_to,
+                            frac=c_frac,
                             status=f"Committed {committed_up_to}/{n_frames} frames...",
                         )
                     elif kind == "done":
@@ -539,8 +576,11 @@ def main() -> int:
             return 0
         progress.update(state="error", status=f"Error: {msg}")
         progress.log(f"Job {job_id} FAILED: {msg}")
+        progress.close()
+        show_dialog("error", "LTX-FX Failed", msg, enabled=progress.ui_enabled)
         return 1
     finally:
+        progress.close()
         glob_chunks = list(staging_dir.glob(f"ltxfx_job_{job_id}_out*")) if staging_dir.is_dir() else []
         for p in [input_bin, cfg_path, cancel_path, pending_marker, *chunk_files_to_clean, *glob_chunks]:
             try:
