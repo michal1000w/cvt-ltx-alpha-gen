@@ -16,14 +16,14 @@ struct FrameHarmStats {
   bool has_fg = false;
   bool has_fg_stats = false;
   bool has_fg_bounds = false;
-  float fg_l_p05 = 0.05f;
+  float fg_l_p01 = 0.05f;
   float fg_l_med = 0.50f;
   float fg_l_p90 = 0.90f;
   float fg_a_med = 0.0f;
   float fg_b_med = 0.0f;
   float fg_chr_p75 = 0.08f;
 
-  float bg_l_p05 = 0.05f;
+  float bg_l_p01 = 0.05f;
   float bg_l_med = 0.50f;
   float bg_l_p90 = 0.90f;
   float bg_a_amb = 0.0f;

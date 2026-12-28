@@ -63,6 +63,26 @@ static void testProxyStage1AndBottomUpHalo() {
   assert(below_val > above_val + 0.3f);
 }
 
+// Naturally dark subject on a brighter plate whose black/white points already agree: blacks MUST NOT lift!
+static void testProxyStage1KeepsMatchedBlacks() {
+  const int pw = 64, ph = 36;
+  std::vector<float> bg(pw * ph * 3), fg(pw * ph * 3), alpha(pw * ph, 0.0f);
+  for (int i = 0; i < pw * ph; ++i) {
+    const float b = (i % 10 == 0) ? 0.12f : ((i % 10 < 7) ? 0.45f : 0.60f);
+    const float f = (i % 10 == 0) ? 0.12f : ((i % 10 < 8) ? 0.24f : 0.60f);
+    for (int k = 0; k < 3; ++k) { bg[i * 3 + k] = b; fg[i * 3 + k] = f; }
+  }
+  for (int y = 6; y < 30; ++y)
+    for (int x = 16; x < 48; ++x) alpha[y * pw + x] = 1.0f;
+  ProxyStage1Params params;
+  auto field = buildProxyStage1Field(bg.data(), fg.data(), alpha.data(), ph, pw, params);
+  float r, g, b, cr, cg, cb;
+  evaluateProxyStage1Pixel(field, params, 0.5f, 0.5f, 0.45f, 0.45f, 0.45f, 0.12f, 0.12f, 0.12f, 1.0f, r, g, b, cr, cg, cb);
+  assert(std::abs(cg - 0.12f) < 0.04f);
+  evaluateProxyStage1Pixel(field, params, 0.5f, 0.5f, 0.45f, 0.45f, 0.45f, 0.60f, 0.60f, 0.60f, 1.0f, r, g, b, cr, cg, cb);
+  assert(std::abs(cg - 0.60f) < 0.05f);
+}
+
 static void testUnmixHarmonizedFg() {
   float r, g, b, a;
   // Semi-transparent edge pixel (a=0.5): composite = 0.5 * FG(0.8,0.2,0.1) + 0.5 * BG(0.1,0.4,0.9)
@@ -187,6 +207,7 @@ static void testColorSpaceRoundTripAndAutoDetect() {
 int main() {
   testComposeTransform();
   testProxyStage1AndBottomUpHalo();
+  testProxyStage1KeepsMatchedBlacks();
   testUnmixHarmonizedFg();
   testSparseFgThumbAndCache();
   testLtxcStreamWriter();

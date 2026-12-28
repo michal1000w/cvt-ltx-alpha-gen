@@ -62,9 +62,9 @@ int main() {
     }
     FrameHarmStats st;
     st.has_fg = true;
-    st.fg_l_p05 = 0.80f; st.fg_l_med = 0.85f; st.fg_l_p90 = 0.90f;
+    st.fg_l_p01 = 0.80f; st.fg_l_med = 0.85f; st.fg_l_p90 = 0.90f;
     st.fg_a_med = 0.02f; st.fg_b_med = 0.08f; st.fg_chr_p75 = 0.08f;
-    st.bg_l_p05 = 0.18f; st.bg_l_med = 0.22f; st.bg_l_p90 = 0.28f;
+    st.bg_l_p01 = 0.18f; st.bg_l_med = 0.22f; st.bg_l_p90 = 0.28f;
     st.bg_a_amb = -0.01f; st.bg_b_amb = -0.06f; st.bg_key_a = -0.01f; st.bg_key_b = -0.06f;
     st.bg_chr_p75 = 0.06f;
     st.fg_y_top_norm = 24.0f / 128.0f;
@@ -100,6 +100,25 @@ int main() {
     CHECK(std::abs(out_empty[c + 2] - 0.24f) < 1e-6f);
   }
 
+  // 2a. Naturally dark subject on a brighter plate whose black/white points already agree: blacks MUST NOT lift!
+  {
+    const int H = 128, W = 128;
+    std::vector<float> bg(static_cast<size_t>(H) * W * 3, 0.447f);
+    std::vector<float> fg(static_cast<size_t>(H) * W * 3, 0.24f);
+    std::vector<float> al(static_cast<size_t>(H) * W, 0.0f);
+    for (int y = 24; y < 104; ++y)
+      for (int x = 40; x < 88; ++x) al[y * W + x] = 1.0f;
+    const size_t blk = (64 * W + 64) * 3, wht = (64 * W + 70) * 3;
+    for (int k = 0; k < 3; ++k) { fg[blk + k] = 0.125f; fg[wht + k] = 0.72f; }
+    FrameHarmStats st;
+    st.has_fg = true;
+    st.fg_l_p01 = 0.216f; st.fg_l_med = 0.351f; st.fg_l_p90 = 0.59f;
+    st.bg_l_p01 = 0.215f; st.bg_l_med = 0.555f; st.bg_l_p90 = 0.67f;
+    auto out = applyStage1FramePhysics(bg.data(), fg.data(), al.data(), H, W, st, ComposeParams{});
+    CHECK(std::abs(out[blk + 1] - 0.125f) < 0.03f);
+    CHECK(std::abs(out[wht + 1] - 0.72f) < 0.05f);
+  }
+
   // 2b. Non-multiple-of-4 padding (sp.top % 4 != 0) strict superset invariant in buildSingleFrameBinaryLatentMask!
   {
     const int H = 250, W = 250;
@@ -127,8 +146,8 @@ int main() {
       for (int x = 24; x < 40; ++x) al[y * W + x] = 0.4f;
     FrameHarmStats st;
     st.has_fg = true; st.has_fg_stats = true; st.has_fg_bounds = true;
-    st.fg_l_p05 = 0.82f; st.fg_l_med = 0.82f; st.fg_l_p90 = 0.82f;
-    st.bg_l_p05 = 0.82f; st.bg_l_med = 0.82f; st.bg_l_p90 = 0.82f;
+    st.fg_l_p01 = 0.82f; st.fg_l_med = 0.82f; st.fg_l_p90 = 0.82f;
+    st.bg_l_p01 = 0.82f; st.bg_l_med = 0.82f; st.bg_l_p90 = 0.82f;
     ComposeParams params;
     params.exposure_match = 0.0f; params.color_match = 0.0f;
     params.light_wrap = 0.0f; params.shadow_strength = 0.0f;

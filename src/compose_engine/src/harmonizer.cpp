@@ -178,15 +178,15 @@ void smoothClipHarmStats(std::vector<FrameHarmStats>& stats, float sigma_t) {
     double bg_wsum = 0.0;
     double fg_wsum = 0.0;
     double fg_bwsum = 0.0;
-    double bg_l05 = 0, bg_lm = 0, bg_l90 = 0, bg_aa = 0, bg_ba = 0, bg_ka = 0, bg_kb = 0, bg_c = 0;
-    double fg_l05 = 0, fg_lm = 0, fg_l90 = 0, fg_am = 0, fg_bm = 0, fg_c = 0, yt = 0, yb = 0;
+    double bg_l01 = 0, bg_lm = 0, bg_l90 = 0, bg_aa = 0, bg_ba = 0, bg_ka = 0, bg_kb = 0, bg_c = 0;
+    double fg_l01 = 0, fg_lm = 0, fg_l90 = 0, fg_am = 0, fg_bm = 0, fg_c = 0, yt = 0, yb = 0;
 
     for (int d = -rad; d <= rad; ++d) {
       const int j = std::clamp(i + d, 0, n - 1);
       const double w = std::exp(-static_cast<double>(d * d) * inv2s2);
       const auto& s = src[static_cast<size_t>(j)];
       bg_wsum += w;
-      bg_l05 += w * s.bg_l_p05;
+      bg_l01 += w * s.bg_l_p01;
       bg_lm += w * s.bg_l_med;
       bg_l90 += w * s.bg_l_p90;
       bg_aa += w * s.bg_a_amb;
@@ -199,7 +199,7 @@ void smoothClipHarmStats(std::vector<FrameHarmStats>& stats, float sigma_t) {
       // so empty-FG OR proxy-missed thin-FG frames NEVER pollute neighbors with defaults!
       if (s.has_fg_stats) {
         fg_wsum += w;
-        fg_l05 += w * s.fg_l_p05;
+        fg_l01 += w * s.fg_l_p01;
         fg_lm += w * s.fg_l_med;
         fg_l90 += w * s.fg_l_p90;
         fg_am += w * s.fg_a_med;
@@ -214,7 +214,7 @@ void smoothClipHarmStats(std::vector<FrameHarmStats>& stats, float sigma_t) {
     }
     auto& dst = stats[static_cast<size_t>(i)];
     if (bg_wsum > 1e-9) {
-      dst.bg_l_p05 = static_cast<float>(bg_l05 / bg_wsum);
+      dst.bg_l_p01 = static_cast<float>(bg_l01 / bg_wsum);
       dst.bg_l_med = static_cast<float>(bg_lm / bg_wsum);
       dst.bg_l_p90 = static_cast<float>(bg_l90 / bg_wsum);
       dst.bg_a_amb = static_cast<float>(bg_aa / bg_wsum);
@@ -224,7 +224,7 @@ void smoothClipHarmStats(std::vector<FrameHarmStats>& stats, float sigma_t) {
       dst.bg_chr_p75 = static_cast<float>(bg_c / bg_wsum);
     }
     if (dst.has_fg && fg_wsum > 1e-9) {
-      dst.fg_l_p05 = static_cast<float>(fg_l05 / fg_wsum);
+      dst.fg_l_p01 = static_cast<float>(fg_l01 / fg_wsum);
       dst.fg_l_med = static_cast<float>(fg_lm / fg_wsum);
       dst.fg_l_p90 = static_cast<float>(fg_l90 / fg_wsum);
       dst.fg_a_med = static_cast<float>(fg_am / fg_wsum);
@@ -339,7 +339,7 @@ std::vector<FrameHarmStats> computeClipWideHarmStats(
         key_b_v.push_back(bg_b_glb[i]);
       }
     }
-    const float g_l05 = percentileCopy(bg_L_glb, 0.05f);
+    const float g_l01 = percentileCopy(bg_L_glb, 0.01f);
     const float g_l50 = percentileCopy(bg_L_glb, 0.50f);
     const float g_l90 = percentileCopy(bg_L_glb, 0.90f);
     const float g_a50 = percentileCopy(bg_a_glb, 0.50f);
@@ -350,14 +350,14 @@ std::vector<FrameHarmStats> computeClipWideHarmStats(
     const float w_loc = 0.55f * std::clamp(static_cast<float>(bg_L_loc.size()) / 200.0f, 0.0f, 1.0f);
     const float w_glb = 1.0f - w_loc;
     if (w_loc > 1e-4f && !bg_L_loc.empty()) {
-      st.bg_l_p05 = w_loc * percentileCopy(bg_L_loc, 0.05f) + w_glb * g_l05;
+      st.bg_l_p01 = w_loc * percentileCopy(bg_L_loc, 0.01f) + w_glb * g_l01;
       st.bg_l_med = w_loc * percentileCopy(bg_L_loc, 0.50f) + w_glb * g_l50;
       st.bg_l_p90 = w_loc * percentileCopy(bg_L_loc, 0.90f) + w_glb * g_l90;
       st.bg_a_amb = w_loc * percentileCopy(bg_a_loc, 0.50f) + w_glb * g_a50;
       st.bg_b_amb = w_loc * percentileCopy(bg_b_loc, 0.50f) + w_glb * g_b50;
       st.bg_chr_p75 = w_loc * percentileCopy(bg_c_loc, 0.75f) + w_glb * g_c75;
     } else {
-      st.bg_l_p05 = g_l05;
+      st.bg_l_p01 = g_l01;
       st.bg_l_med = g_l50;
       st.bg_l_p90 = g_l90;
       st.bg_a_amb = g_a50;
@@ -375,7 +375,7 @@ std::vector<FrameHarmStats> computeClipWideHarmStats(
     st.has_fg = (native_max_a > 0.01f);
     if (!use_L.empty()) {
       st.has_fg_stats = true;
-      st.fg_l_p05 = percentileCopy(use_L, 0.05f);
+      st.fg_l_p01 = percentileCopy(use_L, 0.01f);
       st.fg_l_med = percentileCopy(use_L, 0.50f);
       st.fg_l_p90 = percentileCopy(use_L, 0.90f);
       st.fg_a_med = percentileCopy(use_a, 0.50f);
@@ -550,14 +550,22 @@ std::vector<float> applyStage1FramePhysics(
   // 4. Per-pixel Safe OKLab Exposure, Black Floor, Ambient+Key WB, Saturation, Light Wrap & Ground AO
   const float em = clamp01(params.exposure_match);
   const float cm = clamp01(params.color_match);
-  const float fg_span = std::max(0.05f, st.fg_l_p90 - st.fg_l_p05);
-  const float bg_span = std::max(0.05f, st.bg_l_p90 - st.bg_l_p05);
-  const float contrast_fade = clamp01((st.fg_l_p90 - st.fg_l_p05) / 0.12f);  // protect flat logos!
-  const float gain_L = std::clamp(bg_span / fg_span, 0.55f, 1.65f);
+  const float fg_span = std::max(0.05f, st.fg_l_p90 - st.fg_l_p01);
+  const float bg_span = std::max(0.05f, st.bg_l_p90 - st.bg_l_p01);
+  const float contrast_fade = clamp01((st.fg_l_p90 - st.fg_l_p01) / 0.12f);  // protect flat logos!
+  // Level targets: move FG exposure only as far as its black/white points fall OUTSIDE the plate's range.
+  // (Chasing the BG median instead would treat a naturally dark subject as underexposed and lift its blacks!)
+  const float lvl_black = std::max(st.bg_l_p01, st.fg_l_p01 - std::max(0.0f, st.fg_l_p90 - st.bg_l_p90));
+  const float lvl_white = std::min(st.bg_l_p90, st.fg_l_p90 + std::max(0.0f, st.bg_l_p01 - st.fg_l_p01));
+  const float lvl_med = lvl_black + (st.fg_l_med - st.fg_l_p01) * (lvl_white - lvl_black) / fg_span;
+  // Contrast may only expand while FG blacks/whites stay inside the plate's own levels.
+  const float room = std::min((lvl_med - st.bg_l_p01) / std::max(0.01f, st.fg_l_med - st.fg_l_p01),
+                              (st.bg_l_p90 - lvl_med) / std::max(0.01f, st.fg_l_p90 - st.fg_l_med));
+  const float gain_L = std::clamp(bg_span / fg_span, 0.55f, std::clamp(room, 1.0f, 1.65f));
   const float eff_gain_L = 1.0f + (gain_L - 1.0f) * 0.65f * em * contrast_fade;
-  const float target_L_med = (1.0f - em) * st.fg_l_med + em * st.bg_l_med;
-  const float est_new_p05 = (st.fg_l_p05 - st.fg_l_med) * eff_gain_L + target_L_med;
-  const float black_shift = (st.bg_l_p05 - est_new_p05) * 0.72f * em;
+  const float target_L_med = (1.0f - em) * st.fg_l_med + em * lvl_med;
+  const float est_new_p01 = (st.fg_l_p01 - st.fg_l_med) * eff_gain_L + target_L_med;
+  const float black_shift = (lvl_black - est_new_p01) * 0.72f * em;
 
   const float sat_scale = std::clamp((st.bg_chr_p75 + 0.02f) / (st.fg_chr_p75 + 0.02f), 0.65f, 1.45f);
   const float eff_sat = 1.0f + (sat_scale - 1.0f) * 0.50f * cm;

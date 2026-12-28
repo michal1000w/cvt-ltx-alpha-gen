@@ -260,7 +260,7 @@ ProxyStage1Field buildProxyStage1Field(
   for (size_t i = 0; i < bg_L_g.size(); ++i) {
     if (bg_L_g[i] >= p80) { ka.push_back(bg_a_g[i]); kb.push_back(bg_b_g[i]); }
   }
-  const float gl05 = percentileCpu(bg_L_g, 0.05f);
+  const float gl01 = percentileCpu(bg_L_g, 0.01f);
   const float gl50 = percentileCpu(bg_L_g, 0.50f);
   const float gl90 = percentileCpu(bg_L_g, 0.90f);
   const float ga50 = percentileCpu(bg_a_g, 0.50f);
@@ -269,9 +269,9 @@ ProxyStage1Field buildProxyStage1Field(
 
   const float wl = 0.55f * clamp01Cmp(static_cast<float>(bg_L_l.size()) / 150.0f);
   const float wg = 1.0f - wl;
-  float bl05 = gl05, bl50 = gl50, bl90 = gl90, bc75 = gc75;
+  float bl01 = gl01, bl50 = gl50, bl90 = gl90, bc75 = gc75;
   if (wl > 1e-4f && !bg_L_l.empty()) {
-    bl05 = wl * percentileCpu(bg_L_l, 0.05f) + wg * gl05;
+    bl01 = wl * percentileCpu(bg_L_l, 0.01f) + wg * gl01;
     bl50 = wl * percentileCpu(bg_L_l, 0.50f) + wg * gl50;
     bl90 = wl * percentileCpu(bg_L_l, 0.90f) + wg * gl90;
     f.bg_a_amb = wl * percentileCpu(bg_a_l, 0.50f) + wg * ga50;
@@ -285,21 +285,28 @@ ProxyStage1Field buildProxyStage1Field(
   f.bg_key_a = (ka.size() >= 12) ? percentileCpu(ka, 0.50f) : ga50;
   f.bg_key_b = (kb.size() >= 12) ? percentileCpu(kb, 0.50f) : gb50;
 
-  const float fl05 = percentileCpu(uL, 0.05f);
+  const float fl01 = percentileCpu(uL, 0.01f);
   f.fg_l_med = percentileCpu(uL, 0.50f);
   const float fl90 = percentileCpu(uL, 0.90f);
   f.fg_a_med = percentileCpu(ua, 0.50f);
   f.fg_b_med = percentileCpu(ub, 0.50f);
   const float fc75 = percentileCpu(uc, 0.75f);
 
-  const float fg_span = std::max(0.05f, fl90 - fl05);
-  const float bg_span = std::max(0.05f, bl90 - bl05);
-  const float cf = clamp01Cmp((fl90 - fl05) / 0.12f);
-  const float gain = std::max(0.55f, std::min(1.65f, bg_span / fg_span));
+  const float fg_span = std::max(0.05f, fl90 - fl01);
+  const float bg_span = std::max(0.05f, bl90 - bl01);
+  const float cf = clamp01Cmp((fl90 - fl01) / 0.12f);
+  // Level targets (exact parity with engine applyStage1FramePhysics): move FG exposure only as far as its
+  // black/white points fall OUTSIDE the plate's range, never toward the BG median (lifts dark subjects!).
+  const float lvl_black = std::max(bl01, fl01 - std::max(0.0f, fl90 - bl90));
+  const float lvl_white = std::min(bl90, fl90 + std::max(0.0f, bl01 - fl01));
+  const float lvl_med = lvl_black + (f.fg_l_med - fl01) * (lvl_white - lvl_black) / fg_span;
+  const float room = std::min((lvl_med - bl01) / std::max(0.01f, f.fg_l_med - fl01),
+                              (bl90 - lvl_med) / std::max(0.01f, fl90 - f.fg_l_med));
+  const float gain = std::max(0.55f, std::min(std::max(1.0f, std::min(1.65f, room)), bg_span / fg_span));
   f.eff_gain_L = 1.0f + (gain - 1.0f) * 0.65f * f.em * cf;
-  f.target_L_med = (1.0f - f.em) * f.fg_l_med + f.em * bl50;
-  const float est_p05 = (fl05 - f.fg_l_med) * f.eff_gain_L + f.target_L_med;
-  f.black_shift = (bl05 - est_p05) * 0.72f * f.em;
+  f.target_L_med = (1.0f - f.em) * f.fg_l_med + f.em * lvl_med;
+  const float est_p01 = (fl01 - f.fg_l_med) * f.eff_gain_L + f.target_L_med;
+  f.black_shift = (lvl_black - est_p01) * 0.72f * f.em;
 
   const float sat_s = std::max(0.65f, std::min(1.45f, (bc75 + 0.02f) / (fc75 + 0.02f)));
   f.eff_sat = 1.0f + (sat_s - 1.0f) * 0.50f * f.cm;

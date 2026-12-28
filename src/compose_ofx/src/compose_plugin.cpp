@@ -71,7 +71,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.compose";
 constexpr const char* kPluginLabel = "LTX-Compose";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-compose-mlx-cpp-v2";
+constexpr const char* kModelVersion = "ltx2.5-compose-mlx-cpp-v3";
 constexpr const char* kDummyVersion = "ltx-compose-dummy-1.0";
 
 constexpr const char* kClipForeground = "Foreground";
