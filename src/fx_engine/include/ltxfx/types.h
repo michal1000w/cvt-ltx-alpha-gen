@@ -322,6 +322,28 @@ inline std::pair<int, int> computeEffectiveWorkingResolution(
   return {uh, uw};
 }
 
+// Guided edit of existing footage (FxVideoDit::editFromSource). Edit strength picks the first noise level:
+// low values can only touch surface detail, high values can add large new elements.
+inline constexpr float kSourceEditGuidance = 3.8f;
+inline std::vector<float> computeSourceEditSigmas(float edit_strength, QualityMode quality) {
+  const float s = std::clamp(std::isfinite(edit_strength) ? edit_strength : 0.70f, 0.05f, 1.0f);
+  static constexpr float kX[5] = {0.05f, 0.15f, 0.40f, 0.70f, 1.00f};
+  static constexpr float kY[5] = {0.45f, 0.60f, 0.80f, 0.92f, 0.97f};
+  float s0 = kY[4];
+  for (int i = 0; i < 4; ++i) {
+    if (s <= kX[i + 1]) {
+      s0 = kY[i] + (s - kX[i]) / (kX[i + 1] - kX[i]) * (kY[i + 1] - kY[i]);
+      break;
+    }
+  }
+  std::vector<float> r = {1.0f, 0.924f, 0.815f, 0.674f, 0.522f, 0.326f};
+  if (quality == QualityMode::Fast) r = {1.0f, 0.86f, 0.66f, 0.36f};
+  if (quality == QualityMode::Preview) r = {1.0f, 0.74f, 0.36f};
+  for (float& v : r) v *= s0;
+  r.push_back(0.0f);
+  return r;
+}
+
 // Area-aware Auto chunk length & hard < 96 GB clamp (snapped to 1 + 8k >= 17).
 inline int clampFxChunkFrames(int requested_frames, int work_h, int work_w) {
   const int64_t px = std::max<int64_t>(1, static_cast<int64_t>(work_h) * static_cast<int64_t>(work_w));
@@ -347,6 +369,12 @@ struct ChunkSpec {
   int length = 0;
   int overlap_with_prev = 0;  // 0 for chunk 0; exact 9 (or 1 fallback) for chunk > 0
 };
+
+// Frames shared by neighbouring chunks; same rule as fx_chunk_overlap in the Python worker.
+inline int fxChunkOverlap(int chunk_len, bool source_edit) {
+  if (!source_edit) return 9;
+  return chunk_len >= 65 ? 25 : chunk_len >= 33 ? 17 : 9;
+}
 
 // Exact causal-overlap sequential chunk planner (O = 9 frames = 2 causal latent frames when L >= 17;
 // automatic O = 1 fallback if L < 17 so stride >= 1 and infinite loops are impossible).
@@ -384,6 +412,7 @@ struct EngineConfig {
   std::string model_dir;
   std::string staging_dir;        // Canonical staging root for isSafeStagedPath containment
   std::string prompt_cache_dir;   // Canonical prompt-cache root (strict O_NOFOLLOW regular files)
+  std::string engine_id;          // Build identity given by the launcher, echoed in the daemon metadata
   bool keep_transformer = true;
   bool disable_min_floor_for_test = false;
 };
@@ -399,6 +428,7 @@ struct FxRunRequest {
   std::string output_prefix;
   std::string embeddings_path;
   std::string uncond_embeddings_path;
+  std::string source_embeddings_path;  // Matched "same scene, no effect" prompt; enables FlowEdit for guided edits
   float guidance_scale = 0.0f;  // 0.0 = Auto mode-optimal APG guidance; >=1.0 = explicit
   float fps = 24.0f;
   QualityMode quality = QualityMode::Balanced;

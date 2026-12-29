@@ -115,6 +115,14 @@ def plan_fx_chunks(total_frames: int, chunk_len: int, overlap: int = 9) -> list[
     return out
 
 
+def fx_chunk_overlap(chunk_len: int, source_edit: bool) -> int:
+    """Frames shared by neighbouring chunks. Guided edits build every chunk on the untouched plate, so they need to see
+    more of the effect's motion to carry it on; with 9 shared frames it fades out in the next chunk."""
+    if not source_edit:
+        return 9
+    return 25 if chunk_len >= 65 else 17 if chunk_len >= 33 else 9
+
+
 def clamp_fx_chunk_frames(requested: int, work_h: int, work_w: int) -> int:
     px = max(1, work_h * work_w)
     if px > 9_000_000:

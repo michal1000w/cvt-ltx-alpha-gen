@@ -216,7 +216,8 @@ mx::array FxVaeEncoder::encodeSingle(const mx::array& pixels_bfhwc, bool use_bf1
 
 std::pair<mx::array, bool> FxVaeEncoder::encode(
     const mx::array& pixels_bfhwc,
-    VaePrecision precision) const {
+    VaePrecision precision,
+    int64_t max_untiled_volume) const {
   if (!loaded_) throw std::runtime_error("FxVaeEncoder not loaded");
   if (pixels_bfhwc.ndim() != 5 || pixels_bfhwc.shape(4) != 3) {
     throw std::invalid_argument("FxVaeEncoder expects (B, F, H, W, 3) pixels");
@@ -235,7 +236,8 @@ std::pair<mx::array, bool> FxVaeEncoder::encode(
   // BF16 conv3d im2col uses 50% less memory than FP32:
   //   - BF16 untiled cap: vol <= 80M (covers 4K x 9f = 75.2M untiled at ~55 GB peak, and 1080p x 33f!)
   //   - FP32 untiled cap: vol <= 36M (4K x 9f tiles cleanly at ~46 GB peak!)
-  const int64_t vol_cap = use_bf16 ? 80000000LL : 36000000LL;
+  const int64_t default_cap = use_bf16 ? 80000000LL : 36000000LL;
+  const int64_t vol_cap = (max_untiled_volume > 0) ? std::min<int64_t>(default_cap, max_untiled_volume) : default_cap;
   if ((area <= 9000000LL && vol <= vol_cap) || (H <= 1024 && W <= 1024 && F <= 33)) {
     mx::array out = encodeSingle(pixels_bfhwc, use_bf16);
     mx::eval(out);

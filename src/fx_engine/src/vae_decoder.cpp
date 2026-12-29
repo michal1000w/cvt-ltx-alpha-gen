@@ -617,7 +617,8 @@ DecodeResult FxVaeDecoder::decodeImpl(
     uint64_t seed,
     mx::Dtype det_dtype,
     mx::Dtype s5_dtype,
-    uint64_t seed_offset) const {
+    uint64_t seed_offset,
+    int64_t noise_start_frame) const {
   const int t_in = latent_bcfhw.shape(2);
   const int h_in = latent_bcfhw.shape(3);
   const int w_in = latent_bcfhw.shape(4);
@@ -689,12 +690,17 @@ DecodeResult FxVaeDecoder::decodeImpl(
     mx::eval(context);
     x = mx::array(0.0f);
 
-    mx::array global_noise = mx::random::normal(
-        {1, 3, keep_f, full_pix_h, full_pix_w}, mx::float32, 0.0f, 1.0f,
-        mx::random::key(seed + seed_offset));
-    mx::array noise_patched = mx::astype(patchifyNoiseBcfhwToBfhwc(global_noise), s5_dtype);
+    mx::array noise_patched{0.0f};
+    if (noise_start_frame >= 0) {
+      noise_patched = generatePatchedNoiseTile(
+          static_cast<int>(noise_start_frame), keep_f, 0, full_h4, 0, full_w4, seed + seed_offset, s5_dtype);
+    } else {
+      mx::array global_noise = mx::random::normal(
+          {1, 3, keep_f, full_pix_h, full_pix_w}, mx::float32, 0.0f, 1.0f,
+          mx::random::key(seed + seed_offset));
+      noise_patched = mx::astype(patchifyNoiseBcfhwToBfhwc(global_noise), s5_dtype);
+    }
     mx::eval(noise_patched);
-    global_noise = mx::array(0.0f);
 
     RopeTables3D rope5 = makeRope3dTables(keep_f, full_h4, full_w4);
     mx::array s5_out = runStage5Core(context, noise_patched, rope5, s5_dtype);
@@ -834,7 +840,8 @@ DecodeResult FxVaeDecoder::decodeImpl(
         }
 
         mx::array noise_tile = generatePatchedNoiseTile(
-            pf0, tf_run, ys0 * 2, th4, xs0 * 2, tw4, noise_seed_key, s5_dtype);
+            pf0 + static_cast<int>(std::max<int64_t>(0, noise_start_frame)), tf_run, ys0 * 2, th4, xs0 * 2, tw4,
+            noise_seed_key, s5_dtype);
         RopeTables3D rope5 = makeRope3dTables(tf_run, th4, tw4);
         mx::array s5_tile = runStage5Core(ctx_tile, noise_tile, rope5, s5_dtype);
         ctx_tile = mx::array(0.0f);
@@ -912,7 +919,8 @@ DecodeResult FxVaeDecoder::decodeToRgb(
     int crop_w,
     uint64_t seed,
     VaePrecision precision,
-    uint64_t seed_offset) const {
+    uint64_t seed_offset,
+    int64_t noise_start_frame) const {
   if (!loaded_) {
     throw std::runtime_error("FxVaeDecoder weights are not loaded");
   }
@@ -923,17 +931,17 @@ DecodeResult FxVaeDecoder::decodeToRgb(
   if (precision == VaePrecision::ExactFp32) {
     return decodeImpl(
         latent_bcfhw, crop_top, crop_left, crop_h, crop_w, seed,
-        mx::float32, mx::float32, seed_offset);
+        mx::float32, mx::float32, seed_offset, noise_start_frame);
   }
 
   DecodeResult res = decodeImpl(
       latent_bcfhw, crop_top, crop_left, crop_h, crop_w, seed,
-      mx::bfloat16, mx::float16, seed_offset);
+      mx::bfloat16, mx::float16, seed_offset, noise_start_frame);
   if (!mx::all(mx::isfinite(res.rgb_fhw3)).item<bool>()) {
     mx::clear_cache();
     res = decodeImpl(
         latent_bcfhw, crop_top, crop_left, crop_h, crop_w, seed,
-        mx::float32, mx::float32, seed_offset);
+        mx::float32, mx::float32, seed_offset, noise_start_frame);
     res.fp32_fallback_triggered = true;
   }
   return res;

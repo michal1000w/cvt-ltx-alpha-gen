@@ -319,14 +319,12 @@ FxVideoDit::TextKvCache FxVideoDit::precomputeTextKvForStep(
   return cache;
 }
 
-mx::array FxVideoDit::forwardVelocity(
+FxVideoDit::Stream FxVideoDit::beginStream(
     const mx::array& tokens_bf16,
     const mx::array& binary_mask_n_fp32,
     float sigma,
     int tokens_per_frame,
     const mx::array& video_text_bf16,
-    const mx::array& cos_rope,
-    const mx::array& sin_rope,
     const TextKvCache* precomputed_text_kv) const {
   if (!loaded()) {
     throw std::runtime_error("FxVideoDit weights are not loaded");
@@ -336,8 +334,6 @@ mx::array FxVideoDit::forwardVelocity(
       binary_mask_n_fp32.ndim() != 1 || binary_mask_n_fp32.shape(0) != n_tokens) {
     throw std::invalid_argument("FxVideoDit::forwardVelocity invalid token or mask shapes");
   }
-  const int eval_every = (n_tokens > 32000) ? 1 : ((n_tokens > 16000) ? 2 : 6);
-
   mx::array hidden = weights_.patchify_proj.forward(mx::astype(tokens_bf16, mx::bfloat16), true);
 
   // LTX-2.5 keyframes_abs_pos_embedding on first latent frame [0, lh*lw)
@@ -366,77 +362,167 @@ mx::array FxVideoDit::forwardVelocity(
     prompt_params = mx::reshape(prompt_params_flat, {2, 4096});
   }
 
+  return Stream{hidden, adaln_params_2, embedded_ts_sigma, prompt_params, video_text_bf16, precomputed_text_kv};
+}
+
+void FxVideoDit::runBlock(
+    int b,
+    Stream& s,
+    const mx::array& mask,
+    const mx::array& cos_rope,
+    const mx::array& sin_rope,
+    SharedSelfKv* shared) const {
   const float sdpa_scale = 1.0f / std::sqrt(128.0f);
-  const int num_blocks = static_cast<int>(weights_.blocks.size());
+  const DitBlockWeights& blk = weights_.blocks[b];
+  mx::array p = mx::add(s.adaln, mx::expand_dims(blk.scale_shift_table, 0));
+  auto getMode = [&](int idx) -> mx::array {
+    return mx::squeeze(mx::slice(p, {0, idx, 0}, {2, idx + 1, 4096}), 1);
+  };
 
-  for (int b = 0; b < num_blocks; ++b) {
-    const DitBlockWeights& blk = weights_.blocks[b];
-    mx::array p = mx::add(adaln_params_2, mx::expand_dims(blk.scale_shift_table, 0));
-    auto getMode = [&](int idx) -> mx::array {
-      return mx::squeeze(mx::slice(p, {0, idx, 0}, {2, idx + 1, 4096}), 1);
-    };
-
-    // 1. Single-Stream Bidirectional 3D Self-Attention (N tokens -> 4x less attention FLOPs than 2N!)
-    {
-      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(0), getMode(1), binary_mask_n_fp32);
-      mx::array qkvg_raw = blk.attn1_qkvg.forward(normed, /*add_bias=*/false);
-      auto [q, k, v, gate_logits] = fusedDitAttn1QkvgNormRopeSingle(
-          qkvg_raw, blk.attn1_qkvg_bias, blk.attn1_q_norm, blk.attn1_k_norm, cos_rope, sin_rope);
-      mx::array sdpa_out = mx::fast::scaled_dot_product_attention(
-          q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
-      mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
-      mx::array sa_out = blk.attn1_out.forward(gated, /*add_bias=*/true);
-      hidden = fusedResidualGatePerTokenMask(hidden, sa_out, getMode(2), binary_mask_n_fp32);
-    }
-
-    // 2. Prompt Cross-Attention
-    {
-      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(6), getMode(7), binary_mask_n_fp32);
-      mx::array qg_raw = blk.attn2_qg.forward(normed, /*add_bias=*/false);
-      auto [q, gate_logits] = fusedDitAttn2QgNorm(qg_raw, blk.attn2_qg_bias, blk.attn2_q_norm);
-
-      mx::array sdpa_out{0.0f};
-      if (precomputed_text_kv) {
-        sdpa_out = mx::fast::scaled_dot_product_attention(
-            q, precomputed_text_kv->k[b], precomputed_text_kv->v[b],
-            sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+  // 1. Single-Stream Bidirectional 3D Self-Attention (N tokens -> 4x less attention FLOPs than 2N!)
+  {
+    mx::array normed = fusedAdalnRmsNormPerTokenMask(s.hidden, getMode(0), getMode(1), mask);
+    mx::array qkvg_raw = blk.attn1_qkvg.forward(normed, /*add_bias=*/false);
+    auto [q, k, v, gate_logits] = fusedDitAttn1QkvgNormRopeSingle(
+        qkvg_raw, blk.attn1_qkvg_bias, blk.attn1_q_norm, blk.attn1_k_norm, cos_rope, sin_rope);
+    if (shared) {
+      if (!shared->filled) {
+        shared->k = k;
+        shared->v = v;
+        shared->filled = true;
       } else {
-        mx::array vp = mx::add(prompt_params, blk.prompt_scale_shift_table);
-        mx::array vp_shift = mx::slice(vp, {0, 0}, {1, 4096});
-        mx::array vp_scale = mx::slice(vp, {1, 0}, {2, 4096});
-        mx::array text_scaled = fusedDitPromptModulateMetal(video_text_bf16, vp_shift, vp_scale);
-        mx::array kv_raw = blk.attn2_kv.forward(text_scaled, /*add_bias=*/false);
-        auto [k, v] = fusedDitAttn2KvNorm(kv_raw, blk.attn2_kv_bias, blk.attn2_k_norm);
-        sdpa_out = mx::fast::scaled_dot_product_attention(
-            q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+        k = mx::concatenate({k, shared->k}, 2);
+        v = mx::concatenate({v, shared->v}, 2);
       }
-      mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
-      mx::array ca_out = blk.attn2_out.forward(gated, /*add_bias=*/true);
-      hidden = fusedResidualGatePerTokenMask(hidden, ca_out, getMode(8), binary_mask_n_fp32);
     }
-
-    // 3. Feed-Forward
-    {
-      mx::array normed = fusedAdalnRmsNormPerTokenMask(hidden, getMode(3), getMode(4), binary_mask_n_fp32);
-      mx::array ff_h = geluTanh(blk.ff_proj_in.forward(normed, /*add_bias=*/false));
-      mx::array ff_out = blk.ff_proj_out.forward(ff_h, /*add_bias=*/false);
-      hidden = fusedResidualGatePerTokenMask(hidden, ff_out, getMode(5), binary_mask_n_fp32);
-    }
-
-    if ((b + 1) % eval_every == 0 && (b + 1) < num_blocks) {
-      mx::eval(hidden);
-    }
+    mx::array sdpa_out = mx::fast::scaled_dot_product_attention(
+        q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+    mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
+    mx::array sa_out = blk.attn1_out.forward(gated, /*add_bias=*/true);
+    s.hidden = fusedResidualGatePerTokenMask(s.hidden, sa_out, getMode(2), mask);
   }
 
+  // 2. Prompt Cross-Attention
+  {
+    mx::array normed = fusedAdalnRmsNormPerTokenMask(s.hidden, getMode(6), getMode(7), mask);
+    mx::array qg_raw = blk.attn2_qg.forward(normed, /*add_bias=*/false);
+    auto [q, gate_logits] = fusedDitAttn2QgNorm(qg_raw, blk.attn2_qg_bias, blk.attn2_q_norm);
+
+    mx::array sdpa_out{0.0f};
+    if (s.text_kv) {
+      sdpa_out = mx::fast::scaled_dot_product_attention(
+          q, s.text_kv->k[b], s.text_kv->v[b],
+          sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+    } else {
+      mx::array vp = mx::add(s.prompt_params, blk.prompt_scale_shift_table);
+      mx::array vp_shift = mx::slice(vp, {0, 0}, {1, 4096});
+      mx::array vp_scale = mx::slice(vp, {1, 0}, {2, 4096});
+      mx::array text_scaled = fusedDitPromptModulateMetal(s.text, vp_shift, vp_scale);
+      mx::array kv_raw = blk.attn2_kv.forward(text_scaled, /*add_bias=*/false);
+      auto [k, v] = fusedDitAttn2KvNorm(kv_raw, blk.attn2_kv_bias, blk.attn2_k_norm);
+      sdpa_out = mx::fast::scaled_dot_product_attention(
+          q, k, v, sdpa_scale, /*window_size=*/-1, "", std::nullopt);
+    }
+    mx::array gated = fusedSdpaGateTranspose(sdpa_out, gate_logits);
+    mx::array ca_out = blk.attn2_out.forward(gated, /*add_bias=*/true);
+    s.hidden = fusedResidualGatePerTokenMask(s.hidden, ca_out, getMode(8), mask);
+  }
+
+  // 3. Feed-Forward
+  {
+    mx::array normed = fusedAdalnRmsNormPerTokenMask(s.hidden, getMode(3), getMode(4), mask);
+    mx::array ff_h = geluTanh(blk.ff_proj_in.forward(normed, /*add_bias=*/false));
+    mx::array ff_out = blk.ff_proj_out.forward(ff_h, /*add_bias=*/false);
+    s.hidden = fusedResidualGatePerTokenMask(s.hidden, ff_out, getMode(5), mask);
+  }
+}
+
+mx::array FxVideoDit::finishStream(const Stream& s) const {
+  const int n_tokens = s.hidden.shape(0);
   // Output block (for strictly binary mask, m=0 tokens are clamped back to clean_latent in step update)
-  mx::array out_ss = mx::add(weights_.scale_shift_table, embedded_ts_sigma);
+  mx::array out_ss = mx::add(weights_.scale_shift_table, s.embedded_ts);
   mx::array out_shift = mx::slice(out_ss, {0, 0}, {1, 4096});
   mx::array out_scale = mx::slice(out_ss, {1, 0}, {2, 4096});
   mx::array normed_out = fusedDitFinalNormAdalnMetal(
-      hidden, out_shift, out_scale, static_cast<uint32_t>(n_tokens));
+      s.hidden, out_shift, out_scale, static_cast<uint32_t>(n_tokens));
   mx::array vel = weights_.proj_out.forward(normed_out, /*add_bias=*/true);
   mx::eval(vel);
   return vel;
+}
+
+mx::array FxVideoDit::forwardVelocity(
+    const mx::array& tokens_bf16,
+    const mx::array& binary_mask_n_fp32,
+    float sigma,
+    int tokens_per_frame,
+    const mx::array& video_text_bf16,
+    const mx::array& cos_rope,
+    const mx::array& sin_rope,
+    const TextKvCache* precomputed_text_kv) const {
+  Stream s = beginStream(tokens_bf16, binary_mask_n_fp32, sigma, tokens_per_frame, video_text_bf16, precomputed_text_kv);
+  const int n_tokens = tokens_bf16.shape(0);
+  const int eval_every = (n_tokens > 32000) ? 1 : ((n_tokens > 16000) ? 2 : 6);
+  const int num_blocks = static_cast<int>(weights_.blocks.size());
+  for (int b = 0; b < num_blocks; ++b) {
+    runBlock(b, s, binary_mask_n_fp32, cos_rope, sin_rope, nullptr);
+    if ((b + 1) % eval_every == 0 && (b + 1) < num_blocks) {
+      mx::eval(s.hidden);
+    }
+  }
+  return finishStream(s);
+}
+
+std::vector<mx::array> FxVideoDit::forwardVelocityWithSource(
+    const mx::array& source_tokens_bf16,
+    const mx::array& target_tokens_bf16,
+    const mx::array& target_index,
+    const mx::array& reference_index,
+    const mx::array& binary_mask_n_fp32,
+    float sigma,
+    int tokens_per_frame,
+    const StreamText& source_text,
+    const std::vector<StreamText>& target_texts,
+    const mx::array& cos_rope,
+    const mx::array& sin_rope,
+    const CancelFn& is_cancelled) const {
+  if (target_texts.empty() || source_tokens_bf16.shape(0) != target_tokens_bf16.shape(0)) {
+    throw std::invalid_argument("forwardVelocityWithSource needs target texts and equally sized streams");
+  }
+  const int n_tokens = target_tokens_bf16.shape(0);
+  const bool full_target = (target_index.shape(0) == n_tokens);
+  const bool has_ref = (reference_index.size() > 0 && reference_index.shape(0) > 0);
+  Stream src = beginStream(source_tokens_bf16, binary_mask_n_fp32, sigma, tokens_per_frame, *source_text.text, source_text.kv);
+  std::vector<Stream> tgt;
+  tgt.reserve(target_texts.size());
+  for (const StreamText& tt : target_texts) {
+    tgt.push_back(beginStream(target_tokens_bf16, binary_mask_n_fp32, sigma, tokens_per_frame, *tt.text, tt.kv));
+    if (!full_target) tgt.back().hidden = mx::take(tgt.back().hidden, target_index, 0);
+  }
+  const mx::array t_mask = full_target ? binary_mask_n_fp32 : mx::take(binary_mask_n_fp32, target_index, 0);
+  const mx::array t_cos = full_target ? cos_rope : mx::take(cos_rope, target_index, 0);
+  const mx::array t_sin = full_target ? sin_rope : mx::take(sin_rope, target_index, 0);
+  mx::eval({t_mask, t_cos, t_sin});
+  const int eval_every = (n_tokens > 16000) ? 1 : 2;
+  const int num_blocks = static_cast<int>(weights_.blocks.size());
+  for (int b = 0; b < num_blocks; ++b) {
+    // The source stream runs first; when reference_index is non-empty, its strictly disjoint K/V are shared with target streams.
+    SharedSelfKv shared;
+    runBlock(b, src, binary_mask_n_fp32, cos_rope, sin_rope, has_ref ? &shared : nullptr);
+    if (has_ref && reference_index.shape(0) < n_tokens) {
+      shared.k = mx::take(shared.k, reference_index, 2);
+      shared.v = mx::take(shared.v, reference_index, 2);
+    }
+    for (Stream& s : tgt) runBlock(b, s, t_mask, t_cos, t_sin, has_ref ? &shared : nullptr);
+    if ((b + 1) % eval_every == 0 && (b + 1) < num_blocks) {
+      std::vector<mx::array> live{src.hidden};
+      for (const Stream& s : tgt) live.push_back(s.hidden);
+      mx::eval(live);
+      if (is_cancelled && is_cancelled()) throw std::runtime_error("cancelled");
+    }
+  }
+  std::vector<mx::array> out{finishStream(src)};
+  for (const Stream& s : tgt) out.push_back(finishStream(s));
+  return out;
 }
 
 std::pair<mx::array, bool> FxVideoDit::denoise(
@@ -790,6 +876,273 @@ std::pair<mx::array, bool> FxVideoDit::denoise(
   mx::array out_latent = mx::transpose(x_grid, {0, 4, 1, 2, 3});
   mx::eval(out_latent);
   return {out_latent, true};
+}
+
+mx::array FxVideoDit::editFromSource(const SourceEditInputs& in) const {
+  if (!in.source_latent || !in.start_latent || !in.binary_mask_5d || !in.text || !in.source_text ||
+      in.source_latent->ndim() != 5 || in.source_latent->shape(1) != 128 ||
+      in.source_latent->shape() != in.start_latent->shape()) {
+    throw std::invalid_argument("FxVideoDit::editFromSource invalid latents or prompts");
+  }
+  const auto& shp = in.source_latent->shape();
+  const int lf = shp[2], lh = shp[3], lw = shp[4];
+  const int n_tokens = lf * lh * lw;
+  if (static_cast<int64_t>(in.binary_mask_5d->size()) != n_tokens || in.binary_mask_5d->shape(2) != lf) {
+    throw std::invalid_argument("FxVideoDit::editFromSource mask shape mismatch");
+  }
+  if (in.sigmas.size() < 2 || !(in.sigmas.front() <= 1.0f) || in.sigmas.back() < 0.0f) {
+    throw std::invalid_argument("FxVideoDit::editFromSource invalid sigma schedule");
+  }
+  for (size_t i = 0; i + 1 < in.sigmas.size(); ++i) {
+    if (!(in.sigmas[i] > in.sigmas[i + 1])) throw std::invalid_argument("sigmas schedule must be strictly decreasing");
+  }
+  const float cond_fps = std::min((in.fps > 0.0f && std::isfinite(in.fps)) ? in.fps : 24.0f, 30.0f);
+  const float g_scale = std::isfinite(in.guidance_scale) ? std::clamp(in.guidance_scale, 1.0f, 8.0f) : 1.0f;
+  auto textOf = [](const mx::array& t) { return mx::astype((t.ndim() == 3) ? mx::squeeze(t, 0) : t, mx::bfloat16); };
+  const mx::array text = textOf(*in.text);
+  const mx::array source_text = textOf(*in.source_text);
+  auto gridOf = [&](const mx::array& z) { return mx::transpose(mx::astype(z, mx::float32), {0, 2, 3, 4, 1}); };
+  const mx::array source = gridOf(*in.source_latent);
+  mx::array edit = gridOf(*in.start_latent);
+  const mx::array mask = mx::astype(
+      mx::greater_equal(mx::reshape(*in.binary_mask_5d, {1, lf, lh, lw, 1}), mx::array(0.5f)), mx::float32);
+
+  // Explicit carried-edit mask: ONLY editable cells in groups [0, shared_groups) carried from previous chunk.
+  // Unmasked background cells in [0, shared_groups) stay carried == 0 so they remain in reference_index!
+  const int shared_groups = std::clamp(in.shared_groups, 0, lf);
+  mx::array carried = mx::zeros({1, lf, lh, lw, 1}, mx::float32);
+  if (shared_groups > 0) {
+    if (in.release_mask && in.release_mask->ndim() == 5 && in.release_mask->shape(2) == lf) {
+      mx::array rel_sub = mx::astype(
+          mx::greater_equal(
+              mx::reshape(mx::slice(*in.release_mask, {0, 0, 0, 0, 0}, {1, 1, shared_groups, lh, lw}),
+                          {1, shared_groups, lh, lw, 1}),
+              mx::array(0.5f)),
+          mx::float32);
+      carried = mx::slice_update(carried, rel_sub, {0, 0, 0, 0, 0}, {1, shared_groups, lh, lw, 1});
+    } else {
+      mx::array diff_sub = mx::astype(
+          mx::any(mx::not_equal(mx::slice(source, {0, 0, 0, 0, 0}, {1, shared_groups, lh, lw, 128}),
+                                mx::slice(edit, {0, 0, 0, 0, 0}, {1, shared_groups, lh, lw, 128})),
+                  -1, /*keepdims=*/true),
+          mx::float32);
+      carried = mx::slice_update(carried, diff_sub, {0, 0, 0, 0, 0}, {1, shared_groups, lh, lw, 1});
+    }
+  }
+  const mx::array wide_mask = mx::subtract(mx::array(1.0f), carried);
+  mx::eval({carried, wide_mask});
+
+  const int num_steps = static_cast<int>(in.sigmas.size()) - 1;
+  // Disable release on Preview (<= 3 steps) so overlap edits are never erased with only 1 step left.
+  const int release = (num_steps > 3 && in.release_mask && in.earlier_at > in.release) ? std::max(0, in.release) : 0;
+  std::vector<mx::array> masks{mask};
+  for (int r = 1; r <= release; ++r) {
+    const int j = in.earlier_at - r;
+    const mx::array again = mx::astype(
+        mx::greater_equal(mx::reshape(mx::slice(*in.release_mask, {0, 0, j, 0, 0}, {1, 1, j + 1, lh, lw}), {1, 1, lh, lw, 1}), mx::array(0.5f)), mx::float32);
+    masks.push_back(mx::slice_update(masks.back(), again, {0, j, 0, 0, 0}, {1, j + 1, lh, lw, 1}));
+  }
+
+  // Strictly disjoint KV-Edit partition per mask state:
+  //   index     = editable OR carried tokens (evaluated in target streams)
+  //   reference = complement (clean unmasked background tokens, provided by source stream K/V)
+  // index ∩ reference = ∅ and index ∪ reference = {0..n-1} -> exact 1x attention weight everywhere & exact null-edit invariance!
+  struct Cells {
+    int count = 0;
+    mx::array index{0};      // tokens evaluated in the edit passes
+    mx::array reference{0};  // strictly disjoint source-stream K/V tokens
+    mx::array inverse{0};    // token -> row of index, `count` where not evaluated
+    mx::array mask{0.0f};    // 1 = noised
+  };
+  struct Tile {
+    MultiDiffTile box;
+    Cells wide;
+    std::vector<Cells> narrow;  // one per entry of masks
+    mx::array weight{0.0f};
+    mx::array cos_r{0.0f};
+    mx::array sin_r{0.0f};
+  };
+  const auto boxes = planMultiDiffusionTiles(lh, lw);
+  std::vector<Tile> tiles;
+  tiles.reserve(boxes.size());
+  for (const auto& b : boxes) {
+    const int th = b.y1 - b.y0, tw = b.x1 - b.x0;
+    int top = 0, bot = 0, left = 0, right = 0;
+    for (const auto& n : boxes) {
+      if (n.x0 == b.x0 && n.x1 == b.x1) {
+        if (n.y0 < b.y0 && n.y1 > b.y0) top = std::max(top, n.y1 - b.y0);
+        if (n.y0 < b.y1 && n.y1 > b.y1) bot = std::max(bot, b.y1 - n.y0);
+      }
+      if (n.y0 == b.y0 && n.y1 == b.y1) {
+        if (n.x0 < b.x0 && n.x1 > b.x0) left = std::max(left, n.x1 - b.x0);
+        if (n.x0 < b.x1 && n.x1 > b.x1) right = std::max(right, b.x1 - n.x0);
+      }
+    }
+    const auto wy = buildZeroCliffTileWeights1D(th, b.touch_top, b.touch_bottom, top, bot);
+    const auto wx = buildZeroCliffTileWeights1D(tw, b.touch_left, b.touch_right, left, right);
+    Tile t;
+    t.box = b;
+    t.weight = mx::multiply(mx::array(wy.data(), {1, 1, th, 1, 1}, mx::float32),
+                            mx::array(wx.data(), {1, 1, 1, tw, 1}, mx::float32));
+    const int n = lf * th * tw;
+    auto cropMask = [&](const mx::array& m) {
+      mx::array c = mx::contiguous(mx::reshape(mx::slice(m, {0, 0, b.y0, b.x0, 0}, {1, lf, b.y1, b.x1, 1}), {n}));
+      mx::eval(c);
+      return c;
+    };
+    const mx::array tile_carried = cropMask(carried);
+    auto cellsOf = [&](const mx::array& m) {
+      Cells c;
+      c.mask = cropMask(m);
+      mx::array on = mx::maximum(c.mask, tile_carried);
+      mx::eval(on);
+      const float* on_p = on.data<float>();
+      std::vector<int32_t> idx, ref_idx;
+      idx.reserve(static_cast<size_t>(n));
+      ref_idx.reserve(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        if (on_p[i] >= 0.5f) idx.push_back(i);
+        else ref_idx.push_back(i);
+      }
+      c.count = static_cast<int>(idx.size());
+      std::vector<int32_t> inv(static_cast<size_t>(n), c.count);
+      for (int i = 0; i < c.count; ++i) inv[static_cast<size_t>(idx[static_cast<size_t>(i)])] = i;
+      if (c.count > 0) c.index = mx::array(idx.data(), {c.count}, mx::int32);
+      c.reference = ref_idx.empty() ? mx::zeros({0}, mx::int32)
+                                    : mx::array(ref_idx.data(), {static_cast<int>(ref_idx.size())}, mx::int32);
+      c.inverse = mx::array(inv.data(), {n}, mx::int32);
+      return c;
+    };
+    if (in.wide_first_step) t.wide = cellsOf(wide_mask);
+    for (const mx::array& m : masks) t.narrow.push_back(cellsOf(m));
+    const Tile* same = nullptr;
+    for (const auto& p : tiles) {
+      if (p.box.y1 - p.box.y0 == th && p.box.x1 - p.box.x0 == tw) same = &p;
+    }
+    if (same) {
+      t.cos_r = same->cos_r;
+      t.sin_r = same->sin_r;
+    } else {
+      auto [c, s] = computeVideoRopeCosSin(lf, th, tw, cond_fps);
+      t.cos_r = c;
+      t.sin_r = s;
+    }
+    mx::eval({t.weight, t.cos_r, t.sin_r});
+    tiles.push_back(std::move(t));
+  }
+  mx::eval({source, edit, mask, text, source_text});
+
+  // Pure inversion-free FlowEdit all the way to sigma_next = 0.0:
+  // Along the linear trajectory Z_s^FE = X_src + (s0 - s)*(X_tgt - X_src), z_edit = edit + s*(eps - source) is strictly
+  // on-manifold at every step, and integrating ds * (v_tgt - v_src) to s_next = 0 lands cleanly on target data with exact
+  // unedited-region cancellation and source-background KV anchoring through the very last step.
+  int first_step = 0;
+  mx::array anew = mx::array(1.0f);
+  bool any_anew = !in.earlier_edit;
+  if (in.earlier_edit) {
+    while (first_step + 2 < num_steps && in.sigmas[static_cast<size_t>(first_step)] > 0.70f * in.sigmas.front()) ++first_step;
+    const int a = in.earlier_at, b = a + in.earlier_edit->shape(2);
+    any_anew = b < lf;
+    std::vector<float> later(static_cast<size_t>(lf));
+    for (int j = b; j < lf; ++j) later[static_cast<size_t>(j)] = 1.0f;
+    anew = mx::array(later.data(), {1, lf, 1, 1, 1}, mx::float32);
+    const mx::array d = mx::astype(mx::transpose(*in.earlier_edit, {0, 2, 3, 4, 1}), mx::float32);
+    const mx::array m = mx::slice(mask, {0, a, 0, 0, 0}, {1, b, lh, lw, 1});
+    // Exact linear-trajectory share (1 - s_first / s0) without hold[0] overshoot!
+    const float part = std::clamp(1.0f - in.sigmas[static_cast<size_t>(first_step)] / in.sigmas.front(), 0.15f, 0.55f);
+    const mx::array begun = mx::add(mx::slice(edit, {0, a, 0, 0, 0}, {1, b, lh, lw, 128}),
+                                    mx::multiply(m, mx::multiply(mx::array(part, mx::float32), d)));
+    edit = mx::slice_update(edit, begun, {0, a, 0, 0, 0}, {1, b, lh, lw, 128});
+    mx::eval(edit);
+  }
+  int released = 0;
+  const bool start_equals_source = (shared_groups == 0 && !in.earlier_edit);
+  const int start_step = any_anew ? 0 : first_step;
+  for (int i = start_step; i < num_steps; ++i) {
+    if (in.is_cancelled && in.is_cancelled()) throw std::runtime_error("cancelled");
+    const float s = in.sigmas[i];
+    const float ds = in.sigmas[i + 1] - s;
+
+    // Cross-chunk aligned per-group Gaussian noise keyed by absolute latent group index (start_group + f)!
+    std::vector<mx::array> eps_groups;
+    eps_groups.reserve(static_cast<size_t>(lf));
+    for (int f = 0; f < lf; ++f) {
+      const uint64_t gkey = in.seed + 77ULL * static_cast<uint64_t>(i) +
+                            10007ULL * static_cast<uint64_t>(std::max(0, in.start_group) + f);
+      eps_groups.push_back(mx::random::normal({1, 1, lh, lw, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(gkey)));
+    }
+    mx::array eps = (lf == 1) ? eps_groups[0] : mx::concatenate(eps_groups, 1);
+    const bool wide = in.wide_first_step && i == 0;
+
+    // Dynamic release trigger: ensures every released overlap group gets >= 2 steps on Balanced / Fast without ever missing.
+    while (released < release && i < num_steps - 1 &&
+           (s <= (released == 0 ? 0.68f : 0.45f) * in.sigmas.front() ||
+            (num_steps - 1 - i) <= (release - released))) {
+      const int j = in.earlier_at - 1 - released;
+      const mx::array was = mx::slice(edit, {0, j, 0, 0, 0}, {1, j + 1, lh, lw, 128});
+      const mx::array plate = mx::slice(source, {0, j, 0, 0, 0}, {1, j + 1, lh, lw, 128});
+      const mx::array m = mx::slice(masks[static_cast<size_t>(released) + 1], {0, j, 0, 0, 0}, {1, j + 1, lh, lw, 1});
+      const mx::array less = mx::multiply(mx::multiply(m, mx::array(s / in.sigmas.front())), mx::subtract(was, plate));
+      edit = mx::slice_update(edit, mx::subtract(was, less), {0, j, 0, 0, 0}, {1, j + 1, lh, lw, 128});
+      ++released;
+    }
+
+    const mx::array& now = masks[static_cast<size_t>(released)];
+    mx::array shift = mx::multiply(wide ? wide_mask : now, mx::multiply(mx::array(s), mx::subtract(eps, source)));
+    mx::array z_src = mx::astype(mx::add(source, shift), mx::bfloat16);
+    mx::array z_edit = mx::astype(mx::add(edit, shift), mx::bfloat16);
+    mx::eval({z_src, z_edit});
+
+    // Relative low-sigma APG gating + zero-cost step-0 v[2] reuse when z_edit == z_src!
+    // Relative threshold (0.48 * s0) + `i == start_step` keeps Chunk 0 and Chunk 1+ APG parity across ALL edit strengths.
+    const bool do_apg = (g_scale > 1.01f) && (s >= 0.48f * in.sigmas.front() || i == start_step);
+    const bool reuse_v0_as_v2 = (i == 0 && start_equals_source);
+    const bool need_v2_stream = do_apg && !reuse_v0_as_v2;
+
+    TextKvCache kv = precomputeTextKvForStep(text, s);
+    TextKvCache src_kv = precomputeTextKvForStep(source_text, s);
+    mx::array acc = mx::zeros({1, lf, lh, lw, 128}, mx::float32);
+    mx::array wgt = mx::zeros({1, 1, lh, lw, 1}, mx::float32);
+    for (const Tile& t : tiles) {
+      const auto& b = t.box;
+      const int th = b.y1 - b.y0, tw = b.x1 - b.x0, n = lf * th * tw;
+      auto crop = [&](const mx::array& g) {
+        return mx::reshape(mx::slice(g, {0, 0, b.y0, b.x0, 0}, {1, lf, b.y1, b.x1, 128}), {n, 128});
+      };
+      mx::array dv = mx::zeros({n, 128}, mx::float32);
+      const Cells& c = wide ? t.wide : t.narrow[static_cast<size_t>(released)];
+      if (c.count > 0) {
+        std::vector<StreamText> texts{{&text, &kv}};
+        if (need_v2_stream) texts.push_back({&source_text, &src_kv});
+        auto v = forwardVelocityWithSource(
+            crop(z_src), crop(z_edit), c.index, c.reference, c.mask, s, th * tw,
+            {&source_text, &src_kv}, texts, t.cos_r, t.sin_r, in.is_cancelled);
+        const bool full_c = (c.count == n);
+        mx::array v0_sub = full_c ? v[0] : mx::take(v[0], c.index, 0);
+        mx::array vt = v[1];
+        if (do_apg) {
+          const mx::array& v_base = reuse_v0_as_v2 ? v0_sub : v[2];
+          vt = fusedApgGuidedVelocityMetal(v[1], v_base, g_scale, 0.25f, 2.2f);
+        }
+        mx::array d = mx::subtract(mx::astype(vt, mx::float32), mx::astype(v0_sub, mx::float32));
+        dv = full_c ? d : mx::take(mx::concatenate({d, mx::zeros({1, 128}, mx::float32)}, 0), c.inverse, 0);
+      }
+      dv = mx::multiply(mx::reshape(dv, {1, lf, th, tw, 128}), t.weight);
+      acc = mx::slice_update(acc, mx::add(mx::slice(acc, {0, 0, b.y0, b.x0, 0}, {1, lf, b.y1, b.x1, 128}), dv),
+                             {0, 0, b.y0, b.x0, 0}, {1, lf, b.y1, b.x1, 128});
+      wgt = mx::slice_update(wgt, mx::add(mx::slice(wgt, {0, 0, b.y0, b.x0, 0}, {1, 1, b.y1, b.x1, 1}), t.weight),
+                             {0, 0, b.y0, b.x0, 0}, {1, 1, b.y1, b.x1, 1});
+      mx::eval({acc, wgt});
+    }
+    mx::array vel = mx::divide(acc, mx::maximum(wgt, mx::array(1e-6f)));
+    edit = mx::add(edit, mx::multiply(i < first_step ? mx::multiply(now, anew) : now, mx::multiply(mx::array(ds), vel)));
+    mx::eval(edit);
+    mx::clear_cache();
+    if (in.on_step) in.on_step(i + 1, num_steps);
+  }
+  mx::array out = mx::contiguous(mx::astype(mx::transpose(edit, {0, 4, 1, 2, 3}), mx::bfloat16));
+  mx::eval(out);
+  return out;
 }
 
 }  // namespace ltxfx

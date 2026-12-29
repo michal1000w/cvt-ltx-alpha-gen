@@ -36,7 +36,8 @@ class FxVaeDecoder {
       int crop_w,
       uint64_t seed,
       VaePrecision precision = VaePrecision::AutoMixed,
-      uint64_t seed_offset = 2) const;
+      uint64_t seed_offset = 2,
+      int64_t noise_start_frame = -1) const;  // >= 0: decoder noise keyed by absolute frame, so overlapping chunks share grain
 
  private:
   struct LinearW {
@@ -125,7 +126,8 @@ class FxVaeDecoder {
       uint64_t seed,
       mx::Dtype det_dtype,
       mx::Dtype s5_dtype,
-      uint64_t seed_offset) const;
+      uint64_t seed_offset,
+      int64_t noise_start_frame) const;
 
   bool loaded_ = false;
   mx::array stat_mean_fp32_{0.0f};

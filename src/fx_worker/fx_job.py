@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import select
@@ -28,11 +29,17 @@ if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
 from fx_enhance_cli import detect_edit_intent
-from fx_prompt import analyze_scene_telemetry, ensure_fx_uncond_embedding, resolve_fx_prompt_embedding
+from fx_prompt import (
+    analyze_scene_telemetry,
+    ensure_fx_source_embedding,
+    ensure_fx_uncond_embedding,
+    resolve_fx_prompt_embedding,
+)
 from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_cache, write_cached_fx_frame
 from ltxfx_worker.oslayer import ProgressWindow, atomic_write_json, is_valid_hex_id, pid_alive, show_dialog
 from ltxfx_worker.transport import (
     clamp_fx_chunk_frames,
+    fx_chunk_overlap,
     endpoint_exact_cosine_weight,
     plan_fx_chunks,
     read_ltxf_fp16,
@@ -140,7 +147,48 @@ def _ping_daemon(sock_path: Path) -> bool:
         return False
 
 
-def _unload_daemon(sock_path: Path) -> None:
+def _daemon_lock_held(sock_path: Path) -> bool:
+    """True while an engine daemon is alive, even if it is too busy to answer a ping (it holds a POSIX lock)."""
+    try:
+        fd = os.open(str(sock_path) + ".lock", os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _wait_for_daemon(sock_path: Path, progress) -> bool:
+    """Ping the daemon; while it is working on another job, wait for it instead of starting a rival. A long render can take
+    longer than any fixed limit; the wait ends when the job ends, the engine dies, the user cancels or the host quits."""
+    waiting = False
+    while True:
+        if progress.cancelled():
+            raise RuntimeError("cancelled")
+        if _ping_daemon(sock_path):
+            return True
+        if not _daemon_lock_held(sock_path):
+            return False
+        if progress.cancelled():
+            raise RuntimeError("cancelled")
+        if not waiting:
+            waiting = True
+            progress.log("Engine is busy with a previous job; waiting for it")
+            progress.update(status="Waiting for the previous LTX-FX job to finish...")
+        time.sleep(0.3)
+
+
+def engine_build_id(engine_bin: Path) -> str:
+    """Identity of the installed engine binary, so a daemon left over from an older install is never reused."""
+    st = os.stat(engine_bin)
+    return f"{st.st_size:x}-{st.st_mtime_ns:x}"
+
+
+def _unload_daemon(sock_path: Path, is_cancelled=lambda: False) -> None:
     if not sock_path.exists():
         return
     meta_path = Path(str(sock_path) + ".json")
@@ -160,8 +208,9 @@ def _unload_daemon(sock_path: Path) -> None:
     except OSError:
         pass
     if pid > 0:
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and pid_alive(pid):
+        # A daemon that is finishing another job answers late: wait for it instead of racing for its lock.
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline and pid_alive(pid) and not is_cancelled():
             time.sleep(0.1)
 
 
@@ -179,20 +228,24 @@ def ensure_engine_daemon(
     want_model = str(model_dir.resolve())
     want_stage = str(staging_dir.resolve())
     want_pc = str(prompt_cache_dir.resolve())
+    want_id = engine_build_id(engine_bin)
 
-    if _ping_daemon(sock_path) and meta_path.is_file():
+    if _wait_for_daemon(sock_path, progress) and meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if (
                 str(Path(meta.get("model_dir", "")).resolve()) == want_model
                 and str(Path(meta.get("staging_dir", "")).resolve()) == want_stage
                 and str(Path(meta.get("prompt_cache_dir", "")).resolve()) == want_pc
+                and meta.get("engine_id") == want_id
             ):
                 return
         except Exception:
             pass
-        progress.log("Restarting LTX-FX daemon because model/staging/prompt-cache path changed")
-        _unload_daemon(sock_path)
+        progress.log("Restarting LTX-FX daemon because the engine build or a model/staging/prompt-cache path changed")
+        _unload_daemon(sock_path, progress.cancelled)
+        if progress.cancelled():
+            raise RuntimeError("cancelled")
 
     sock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -216,6 +269,7 @@ def ensure_engine_daemon(
                 "--staging-dir", want_stage,
                 "--prompt-cache-dir", want_pc,
                 "--idle-timeout", "600",
+                "--engine-id", want_id,
             ],
             stdin=subprocess.DEVNULL,
             stdout=lf,
@@ -451,6 +505,18 @@ def main() -> int:
                 emit_info=lambda m: (progress.log(m), progress.update(frac=0.16, status=m)),
             )
 
+        # Guided edits that keep the original plate are computed as a difference against this description.
+        source_emb_path: Path | None = None
+        if fx_mode == "masked_region" and not full_synth_in_mask and preserve_plate:
+            source_emb_path = ensure_fx_source_embedding(
+                model_dir=model_dir,
+                prompt_cache_dir=prompt_cache_dir,
+                worker_dir=WORKER_DIR,
+                sock_path=sock_path,
+                is_cancelled=progress.cancelled,
+                emit_info=lambda m: (progress.log(m), progress.update(frac=0.17, status=m)),
+            )
+
         progress.update(
             enhanced_prompt=final_prompt,
             frac=0.18,
@@ -467,7 +533,7 @@ def main() -> int:
             clamp_fx_chunk_frames(req_chunk_len, work_h, work_w),
             clamp_fx_chunk_frames(req_chunk_len, h, w),
         )
-        chunks = plan_fx_chunks(n_frames, chunk_len, overlap=9)
+        chunks = plan_fx_chunks(n_frames, chunk_len, overlap=fx_chunk_overlap(chunk_len, source_emb_path is not None))
         progress.log(f"Chunk plan: work={work_w}x{work_h}, chunk_len={chunk_len}, chunks={chunks}")
 
         # 4. Ensure persistent AF_UNIX engine daemon is running with pinned dirs
@@ -504,6 +570,8 @@ def main() -> int:
         }
         if uncond_emb_path is not None:
             req_obj["uncond_embeddings"] = str(uncond_emb_path)
+        if source_emb_path is not None:
+            req_obj["source_embeddings"] = str(source_emb_path)
 
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(30.0)

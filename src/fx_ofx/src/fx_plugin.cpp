@@ -70,7 +70,7 @@ inline bool getBool(OFX::BooleanParam* p) { bool v = false; if (p) p->getValue(v
 constexpr const char* kPluginId = "com.creativevideotips.ltx.fx";
 constexpr const char* kPluginLabel = "LTX-FX";
 constexpr const char* kPluginGroup = "Creative Video Tips";
-constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v4";
+constexpr const char* kModelVersion = "ltx2.5-fx-mlx-cpp-v5";
 constexpr const char* kDummyVersion = "ltx-fx-dummy-1.0";
 
 // Clip names (AlphaMask avoids Fusion Studio's built-in reserved "EffectMask" pin!)

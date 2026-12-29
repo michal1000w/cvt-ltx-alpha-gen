@@ -26,7 +26,9 @@ class FxVaeEncoder {
   // Output: pair<(1, 128, 1+(F-1)/8, H/32, W/32) bfloat16 (normalized in FP32), bool used_tiling>
   std::pair<mx::array, bool> encode(
       const mx::array& pixels_bfhwc,
-      VaePrecision precision = VaePrecision::AutoMixed) const;
+      VaePrecision precision = VaePrecision::AutoMixed,
+      int64_t max_untiled_volume = 0  // pixel-frames a large machine can take in one piece (0 = the safe default)
+  ) const;
 
  private:
   struct Conv3dW {

@@ -383,6 +383,7 @@ void writeDaemonMeta(const std::string& sock_path, const EngineConfig& cfg, doub
      << "\"model_dir\":\"" << jsonEscape(cfg.model_dir) << "\","
      << "\"staging_dir\":\"" << jsonEscape(cfg.staging_dir) << "\","
      << "\"prompt_cache_dir\":\"" << jsonEscape(cfg.prompt_cache_dir) << "\","
+     << "\"engine_id\":\"" << jsonEscape(cfg.engine_id) << "\","
      << "\"vram_gb\":" << (std::isfinite(vram_gb) ? vram_gb : 0.0)
      << "}\n";
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
@@ -676,6 +677,7 @@ int runSocketServer(
       req.output_prefix = getStr("output_prefix");
       req.embeddings_path = getStr("embeddings");
       req.uncond_embeddings_path = getStr("uncond_embeddings", false);
+      req.source_embeddings_path = getStr("source_embeddings", false);
       const double gs = getNum("guidance_scale", 0.0);
       if (!std::isfinite(gs) || (gs != 0.0 && (gs < 1.0 || gs > 8.0))) {
         throw std::invalid_argument("guidance_scale must be 0.0 (auto) or in [1.0, 8.0]");
@@ -696,6 +698,11 @@ int runSocketServer(
       if (!req.uncond_embeddings_path.empty() &&
           !isSafePromptEmbeddingPath(req.uncond_embeddings_path, base_config.prompt_cache_dir, base_config.model_dir)) {
         throw std::invalid_argument("Unsafe uncond_embeddings path: " + req.uncond_embeddings_path);
+      }
+
+      if (!req.source_embeddings_path.empty() &&
+          !isSafePromptEmbeddingPath(req.source_embeddings_path, base_config.prompt_cache_dir, base_config.model_dir)) {
+        throw std::invalid_argument("Unsafe source_embeddings path: " + req.source_embeddings_path);
       }
 
       auto ch_it = o.find("chunks");

@@ -30,6 +30,13 @@ FX_UNCOND_PROMPT = (
     "unaltered calm scene, empty blank sky, missing subject, no visual effects, "
     "static, blurry, distorted, low quality"
 )
+FX_SOURCE_FILENAME = "emb_fx_source_v2.safetensors"
+# Scene-neutral description of any untouched plate (no daylight/weather bias on dark, night, overcast, or misty shots).
+FX_SOURCE_PROMPT = (
+    "The exact original live-action footage as filmed, completely unaltered, with every existing structure, "
+    "object, plant, person, lighting, and atmosphere intact and untouched. No added visual effects. "
+    "Photorealistic footage."
+)
 PROMPT_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB LRU cap
 PROMPT_CACHE_GRACE_SEC = 600.0  # Protect files modified within last 10 minutes
 MAX_RAW_PROMPT_BYTES = 4096
@@ -305,7 +312,12 @@ def _sweep_prompt_cache_locked(prompt_cache_dir: Path, max_bytes: int = PROMPT_C
     entries = []
     total = 0
     for p in prompt_cache_dir.iterdir():
-        if p.name.startswith(".") or ".tmp." in p.name or p.name == FX_UNCOND_FILENAME:
+        if (
+            p.name.startswith(".")
+            or ".tmp." in p.name
+            or p.name in (FX_UNCOND_FILENAME, FX_SOURCE_FILENAME)
+            or p.name.startswith("emb_fx_source_")
+        ):
             continue
         if not p.is_file() or p.is_symlink():
             continue
@@ -559,7 +571,10 @@ def resolve_fx_prompt_embedding(
             os.close(lock_fd)
 
 
-def ensure_fx_uncond_embedding(
+def _ensure_fixed_embedding(
+    filename: str,
+    prompt: str,
+    label: str,
     *,
     model_dir: Path,
     prompt_cache_dir: Path,
@@ -568,13 +583,11 @@ def ensure_fx_uncond_embedding(
     is_cancelled: Callable[[], bool],
     emit_info: Callable[[str], None] | None = None,
 ) -> Path:
-    """Ensure the universal cached VFX negative embedding exists for APG Contrastive Guidance.
-
-    Encoded ONCE via Gemma-4 12B and reused at 0 ms on every subsequent run.
-    """
+    """Encode a fixed prompt once via Gemma-4 12B; later runs reuse the cached file at 0 ms."""
     _ensure_private_dir(prompt_cache_dir)
-    target = prompt_cache_dir / FX_UNCOND_FILENAME
+    target = prompt_cache_dir / filename
     if _is_valid_regular_file(target, min_bytes=1025):
+        _touch_regular_nofollow(target)
         return target
 
     venv_py = model_dir / "runtime" / "ltx2-mlx" / ".venv" / "bin" / "python"
@@ -591,18 +604,18 @@ def ensure_fx_uncond_embedding(
             # Refuse to follow symlink or leave corrupt stub behind
             st = os.lstat(target)
             if stat.S_ISLNK(st.st_mode):
-                raise RuntimeError(f"Refusing symlinked uncond embedding path: {target}")
+                raise RuntimeError(f"Refusing symlinked embedding path: {target}")
 
         maybe_unload_daemon_before_gemma(sock_path, emit_info)
         if emit_info:
-            emit_info("Caching universal LTX-2.5 APG guidance baseline (one-time)...")
+            emit_info(f"Caching universal LTX-2.5 {label} (one-time)...")
 
-        tmp_emb = prompt_cache_dir / f".tmp.{os.getpid()}.{secrets.token_hex(6)}_{FX_UNCOND_FILENAME}"
+        tmp_emb = prompt_cache_dir / f".tmp.{os.getpid()}.{secrets.token_hex(6)}_{filename}"
         try:
             _run_cancellable_json_child(
                 [str(venv_py), "-I", "-B", str(worker_dir / "fx_encode_cli.py")],
                 {
-                    "final_prompt": FX_UNCOND_PROMPT,
+                    "final_prompt": prompt,
                     "model_dir": str(model_dir),
                     "out_tmp_path": str(tmp_emb),
                 },
@@ -620,3 +633,13 @@ def ensure_fx_uncond_embedding(
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+
+
+def ensure_fx_uncond_embedding(**kwargs) -> Path:
+    """Universal negative embedding for APG guidance."""
+    return _ensure_fixed_embedding(FX_UNCOND_FILENAME, FX_UNCOND_PROMPT, "APG guidance baseline", **kwargs)
+
+
+def ensure_fx_source_embedding(**kwargs) -> Path:
+    """Universal description of the untouched plate for guided edits."""
+    return _ensure_fixed_embedding(FX_SOURCE_FILENAME, FX_SOURCE_PROMPT, "source-plate description", **kwargs)

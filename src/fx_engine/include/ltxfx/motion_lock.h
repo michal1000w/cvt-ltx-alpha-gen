@@ -3,53 +3,108 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace ltxfx {
 
-// 2x3 normalized 2D affine matrix M mapping anchor frame normalized coords (u, v) -> frame t normalized coords (u', v')
-// where u = (x - cx) / sc, v = (y - cy) / sc, cx = orig_w * 0.5, cy = orig_h * 0.5, sc = max(orig_w, orig_h) * 0.5.
+// 3x3 normalized 2D projective homography H (with m22 = 1; reduces identically to 6-DOF affine when m20 = m21 = 0)
+// mapping anchor frame normalized coords (u, v) -> frame t normalized coords (u', v')
+// where u = (x - cx) / sc, v = (y - cy) / sc, cx = (orig_w - 1) / 2, cy = (orig_h - 1) / 2, sc = max(orig_w, orig_h) / 2.
 struct Affine2D {
   double m00 = 1.0, m01 = 0.0, m02 = 0.0;
   double m10 = 0.0, m11 = 1.0, m12 = 0.0;
+  double m20 = 0.0, m21 = 0.0;  // projective denominator w = m20*u + m21*v + 1.0
 
   static Affine2D identity() { return Affine2D{}; }
+
+  bool isProjective() const { return std::abs(m20) > 1e-12 || std::abs(m21) > 1e-12; }
+
+  double det3() const {
+    return m00 * (m11 - m12 * m21) - m01 * (m10 - m12 * m20) + m02 * (m10 * m21 - m11 * m20);
+  }
+
+  static bool composeChecked(const Affine2D& a, const Affine2D& b, Affine2D& out) {
+    const double h00 = a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20;
+    const double h01 = a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21;
+    const double h02 = a.m00 * b.m02 + a.m01 * b.m12 + a.m02;
+    const double h10 = a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20;
+    const double h11 = a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21;
+    const double h12 = a.m10 * b.m02 + a.m11 * b.m12 + a.m12;
+    const double h20 = a.m20 * b.m00 + a.m21 * b.m10 + b.m20;
+    const double h21 = a.m20 * b.m01 + a.m21 * b.m11 + b.m21;
+    const double h22 = a.m20 * b.m02 + a.m21 * b.m12 + 1.0;
+    if (!std::isfinite(h22) || h22 <= 1e-6) return false;
+    const double inv = 1.0 / h22;
+    Affine2D tmp;
+    tmp.m00 = h00 * inv; tmp.m01 = h01 * inv; tmp.m02 = h02 * inv;
+    tmp.m10 = h10 * inv; tmp.m11 = h11 * inv; tmp.m12 = h12 * inv;
+    tmp.m20 = h20 * inv; tmp.m21 = h21 * inv;
+    if (!std::isfinite(tmp.m00 + tmp.m01 + tmp.m02 + tmp.m10 + tmp.m11 + tmp.m12 + tmp.m20 + tmp.m21)) {
+      return false;
+    }
+    out = tmp;
+    return true;
+  }
 
   // Compose: (A * B)(p) = A(B(p))
   static Affine2D compose(const Affine2D& a, const Affine2D& b) {
     Affine2D out;
-    out.m00 = a.m00 * b.m00 + a.m01 * b.m10;
-    out.m01 = a.m00 * b.m01 + a.m01 * b.m11;
-    out.m02 = a.m00 * b.m02 + a.m01 * b.m12 + a.m02;
-    out.m10 = a.m10 * b.m00 + a.m11 * b.m10;
-    out.m11 = a.m10 * b.m01 + a.m11 * b.m11;
-    out.m12 = a.m10 * b.m02 + a.m11 * b.m12 + a.m12;
+    if (!composeChecked(a, b, out)) return Affine2D::identity();
     return out;
   }
 
   bool invert(Affine2D& inv_out) const {
-    const double det = m00 * m11 - m01 * m10;
-    if (!std::isfinite(det) || std::abs(det) < 1e-6) return false;
-    const double idet = 1.0 / det;
+    const double c00 = m11 - m12 * m21;
+    const double c01 = m02 * m21 - m01;
+    const double c02 = m01 * m12 - m02 * m11;
+    const double c10 = m12 * m20 - m10;
+    const double c11 = m00 - m02 * m20;
+    const double c12 = m02 * m10 - m00 * m12;
+    const double c20 = m10 * m21 - m11 * m20;
+    const double c21 = m01 * m20 - m00 * m21;
+    const double c22 = m00 * m11 - m01 * m10;
+    const double det = m00 * c00 + m01 * c10 + m02 * c20;
+    if (!std::isfinite(det) || det <= 1e-6 || !std::isfinite(c22) || c22 <= 1e-6) return false;
+    const double inv = 1.0 / c22;
     Affine2D tmp;
-    tmp.m00 =  m11 * idet;
-    tmp.m01 = -m01 * idet;
-    tmp.m10 = -m10 * idet;
-    tmp.m11 =  m00 * idet;
-    tmp.m02 = -(tmp.m00 * m02 + tmp.m01 * m12);
-    tmp.m12 = -(tmp.m10 * m02 + tmp.m11 * m12);
-    if (!std::isfinite(tmp.m00) || !std::isfinite(tmp.m01) || !std::isfinite(tmp.m02) ||
-        !std::isfinite(tmp.m10) || !std::isfinite(tmp.m11) || !std::isfinite(tmp.m12)) {
+    tmp.m00 = c00 * inv; tmp.m01 = c01 * inv; tmp.m02 = c02 * inv;
+    tmp.m10 = c10 * inv; tmp.m11 = c11 * inv; tmp.m12 = c12 * inv;
+    tmp.m20 = c20 * inv; tmp.m21 = c21 * inv;
+    if (!std::isfinite(tmp.m00 + tmp.m01 + tmp.m02 + tmp.m10 + tmp.m11 + tmp.m12 + tmp.m20 + tmp.m21)) {
       return false;
     }
     inv_out = tmp;
     return true;
   }
 
+  bool mapNormChecked(double u, double v, double& ou, double& ov, double min_w = 0.15) const {
+    const double w = m20 * u + m21 * v + 1.0;
+    if (!std::isfinite(w) || w <= min_w) return false;
+    const double inv_w = 1.0 / w;
+    ou = (m00 * u + m01 * v + m02) * inv_w;
+    ov = (m10 * u + m11 * v + m12) * inv_w;
+    return std::isfinite(ou) && std::isfinite(ov);
+  }
+
   void mapNorm(double u, double v, double& ou, double& ov) const {
-    ou = m00 * u + m01 * v + m02;
-    ov = m10 * u + m11 * v + m12;
+    const double w = m20 * u + m21 * v + 1.0;
+    const double inv_w = (std::isfinite(w) && std::abs(w) > 1e-6) ? (1.0 / w) : 1.0;
+    ou = (m00 * u + m01 * v + m02) * inv_w;
+    ov = (m10 * u + m11 * v + m12) * inv_w;
+  }
+
+  bool mapPixelChecked(
+      double x, double y, double cx, double cy, double sc, double& ox, double& oy, double min_w = 0.15) const {
+    const double inv_sc = 1.0 / sc;
+    const double u = (x - cx) * inv_sc;
+    const double v = (y - cy) * inv_sc;
+    double ou = 0.0, ov = 0.0;
+    if (!mapNormChecked(u, v, ou, ov, min_w)) return false;
+    ox = cx + sc * ou;
+    oy = cy + sc * ov;
+    return std::isfinite(ox) && std::isfinite(oy);
   }
 
   void mapPixel(double x, double y, double cx, double cy, double sc, double& ox, double& oy) const {
@@ -61,97 +116,46 @@ struct Affine2D {
     ox = cx + sc * ou;
     oy = cy + sc * ov;
   }
+
+  // Exact local linear magnification sqrt(|det J(u, v)|) = sqrt(|det H| / w^3).
+  double localMagnifyNorm(double u, double v) const {
+    const double w = m20 * u + m21 * v + 1.0;
+    if (!std::isfinite(w) || w <= 1e-6) return 1e6;
+    return std::sqrt(std::abs(det3()) / (w * w * w));
+  }
 };
 
 struct MotionTrackResult {
-  bool active = false;            // True if stabilization is confident, non-trivial, and safe to apply
-  int anchor_frame = 0;           // Reference frame index in [0, F-1]
+  bool active = false;  // false: canvas and frame coordinates are the same
   int orig_w = 0;
   int orig_h = 0;
-  double max_disp_px = 0.0;       // Max tracked displacement across frames in native pixels
-  double raw_mad = 0.0;           // Pre-stabilization average luma MAD vs anchor
-  double stab_mad = 0.0;          // Post-stabilization average luma MAD vs anchor
-  std::string reason;             // Diagnostic summary (logged in fx.log)
-  std::vector<Affine2D> anchor_to_frame;  // Size F: maps anchor coords -> frame t coords
-  std::vector<Affine2D> frame_to_anchor;  // Size F: exact analytical inverse (frame t -> anchor coords)
+  double max_disp_px = 0.0;    // largest corner displacement in native pixels
+  double max_magnify = 1.0;    // largest frame pixels per canvas-space pixel
+  std::string reason;          // diagnostic summary (fx.log)
+  std::vector<Affine2D> anchor_to_frame;  // canvas space -> frame t
+  std::vector<Affine2D> frame_to_anchor;  // exact inverse
+  std::vector<Affine2D> camera;           // true camera: segment reference -> frame t
+  std::vector<int> segment;               // frames of different segments (cuts) share no geometry
 };
 
-// Track ROI-focused 6-DOF affine camera motion across an entire sequence of proxy luma frames.
-//   proxy_grays: F contiguous frames of size (proxy_h * proxy_w) in [0, 1]
-//   roi_cx_norm, roi_cy_norm: optional focus center in [0, 1]x[0, 1] (pass < 0 for uniform frame weight)
-//   mask_centroids_px: optional per-frame mask centroid (x, y) in native pixels (size 0 or 2*F) to detect
-//                      moving-subject-on-tripod shots and safely disable background counter-warping.
-MotionTrackResult trackRigidCameraMotion6Dof(
+// Global camera motion of a clip, independent of what moves inside it. Corner patches spread evenly over a keyframe are
+// matched with sub-pixel, brightness-invariant Lucas-Kanade; hybrid 2-pt similarity + 4-pt projective RANSAC and
+// anti-parallax gated 8-DOF homography / 6-DOF affine / 4-DOF similarity refinement lock onto the true camera motion.
+MotionTrackResult trackCamera(
     const std::vector<float>& proxy_grays,
-    int F,
+    int frames,
     int proxy_h,
     int proxy_w,
     int orig_h,
     int orig_w,
-    double roi_cx_norm = -1.0,
-    double roi_cy_norm = -1.0,
-    const std::vector<double>& mask_centroids_px = {});
+    const std::vector<double>& mask_centroids_px = {},  // 2 per frame, < 0 = none: agreeing patches near it weigh more
+    const std::function<bool()>& is_cancelled = nullptr);
 
-// Stream proxy luma frames directly from an LTXF file (uses < 20 MB RAM even for 200-frame 8K clips!)
-// and run trackRigidCameraMotion6Dof() across the entire clip so all multi-chunk boundaries share ONE track.
-MotionTrackResult trackLtxfClipMotion6Dof(
-    const std::string& ltxf_path,
-    bool has_mask_ch,
-    bool invert_mask,
-    int max_proxy_w = 640);
+MotionTrackResult trackLtxfCamera(
+    const std::string& ltxf_path, bool has_mask, bool invert_mask, const std::function<bool()>& is_cancelled = nullptr);
 
-// Single-pass forward stabilize + resize from native chunk RGB [chunk_len, orig_h, orig_w, 3]
-// into stabilized ROI working resolution [chunk_len, roi_wh, roi_ww, 3] using anchor_to_frame[chunk_start + t].
-std::vector<float> cropAndStabilizeRoiBatched(
-    const float* chunk_rgb,
-    int chunk_len,
-    int chunk_start,
-    int orig_h,
-    int orig_w,
-    int roi_x0,
-    int roi_y0,
-    int roi_w,
-    int roi_h,
-    int roi_wh,
-    int roi_ww,
-    const MotionTrackResult& track);
-
-// Single-pass forward stabilize + resize from native chunk mask [chunk_len, orig_h, orig_w]
-// into stabilized ROI working resolution [chunk_len, roi_wh, roi_ww] using anchor_to_frame[chunk_start + t].
-std::vector<float> cropAndStabilizeMaskBatched(
-    const float* chunk_mask,
-    int chunk_len,
-    int chunk_start,
-    int orig_h,
-    int orig_w,
-    int roi_x0,
-    int roi_y0,
-    int roi_w,
-    int roi_h,
-    int roi_wh,
-    int roi_ww,
-    const MotionTrackResult& track);
-
-// Single-pass inverse match-move stitch from decoded stabilized ROI [chunk_len, roi_wh, roi_ww, 3]
-// directly back onto native moving chunk_rgb [chunk_len, orig_h, orig_w, 3] blended with per-frame
-// feathered mask [chunk_len, orig_h, orig_w] (100% untouched outer pixels, exact sub-pixel camera lock!).
-void stitchStabilizedRoiInverseMatchMove(
-    float* chunk_rgb_inout,
-    const float* dec_roi_rgb,
-    const float* orig_mask_fhw,
-    int chunk_len,
-    int chunk_start,
-    int orig_h,
-    int orig_w,
-    int roi_x0,
-    int roi_y0,
-    int roi_w,
-    int roi_h,
-    int roi_wh,
-    int roi_ww,
-    bool invert_mask,
-    int guide_expand_px,
-    int feather_r,
-    const MotionTrackResult& track);
+// Same camera, but canvas space glides along a smoothed version of its path: shake is still removed exactly while the canvas
+// does not have to cover a long pan or zoom. Always non-throwing and cheirality-safe.
+MotionTrackResult followSmoothedCamera(const MotionTrackResult& track, double sigma_frames = 12.0);
 
 }  // namespace ltxfx

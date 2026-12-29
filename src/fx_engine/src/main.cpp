@@ -17,6 +17,7 @@ void printUsage() {
       << "Usage:\n"
       << "  ltxfx_engine --serve <sock> --model-dir <dir> --staging-dir <dir> --prompt-cache-dir <dir> [--idle-timeout <sec>]\n"
       << "  ltxfx_engine --model-dir <dir> --input <in.bin> --output-prefix <pfx> --embeddings <emb.safetensors>\n"
+      << "               [--uncond-embeddings <emb.safetensors>] [--source-embeddings <emb.safetensors>] [--preserve-plate <0|1>]\n"
       << "               --fx-mode <masked_region|background_replace|global_v2v|first_frame_i2v|text_to_video>\n"
       << "               [--edit-strength <0.05..1.0>] [--full-synth <0|1>] [--guide-expand <px>] [--invert-guide <0|1>]\n"
       << "               [--quality <balanced|fast|preview>] [--working-scale <native|adaptive_1080|preview_720>]\n"
@@ -45,9 +46,13 @@ int main(int argc, char** argv) {
       else if (a == "--model-dir") cfg.model_dir = need("--model-dir");
       else if (a == "--staging-dir") cfg.staging_dir = need("--staging-dir");
       else if (a == "--prompt-cache-dir") cfg.prompt_cache_dir = need("--prompt-cache-dir");
+      else if (a == "--engine-id") cfg.engine_id = need("--engine-id");
       else if (a == "--input") req.input_path = need("--input");
       else if (a == "--output-prefix") req.output_prefix = need("--output-prefix");
       else if (a == "--embeddings") req.embeddings_path = need("--embeddings");
+      else if (a == "--uncond-embeddings") req.uncond_embeddings_path = need("--uncond-embeddings");
+      else if (a == "--source-embeddings") req.source_embeddings_path = need("--source-embeddings");
+      else if (a == "--preserve-plate") req.preserve_plate = (std::stoi(need("--preserve-plate")) != 0);
       else if (a == "--fx-mode") {
         std::string v = need("--fx-mode");
         if (!ltxfx::isValidFxMode(v)) throw std::invalid_argument("Invalid --fx-mode: " + v);
@@ -102,8 +107,12 @@ int main(int argc, char** argv) {
     const auto hdr = ltxfx::readLtxfHeader(req.input_path);
     const auto [wh, ww] = ltxfx::computeEffectiveWorkingResolution(
         static_cast<int>(hdr.height), static_cast<int>(hdr.width), req.working_scale);
-    const int clamped_ch = ltxfx::clampFxChunkFrames(chunk_frames_opt, wh, ww);
-    req.chunks = ltxfx::planFxChunks(static_cast<int>(hdr.frames), clamped_ch, 9);
+    const int clamped_ch = std::min(
+        ltxfx::clampFxChunkFrames(chunk_frames_opt, wh, ww),
+        ltxfx::clampFxChunkFrames(chunk_frames_opt, static_cast<int>(hdr.height), static_cast<int>(hdr.width)));
+    const bool source_edit = req.mode == ltxfx::FxMode::MaskedRegion && !req.full_synth_in_mask && req.preserve_plate &&
+                             !req.source_embeddings_path.empty();
+    req.chunks = ltxfx::planFxChunks(static_cast<int>(hdr.frames), clamped_ch, ltxfx::fxChunkOverlap(clamped_ch, source_edit));
 
     auto emit = [](const std::string& k, const std::string& p) {
       std::cout << k << (p.empty() ? "" : " " + p) << "\n" << std::flush;

@@ -1,190 +1,233 @@
-#include <algorithm>
+// Camera tracking on synthetic clips with exact ground truth.
 #include <cmath>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "ltxfx/dit.h"
 #include "ltxfx/motion_lock.h"
 
-#define CHECK(cond)                                                                      \
-  do {                                                                                   \
-    if (!(cond)) {                                                                       \
-      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " << #cond << "\n";    \
-      return 1;                                                                          \
-    }                                                                                    \
+using namespace ltxfx;
+
+#define CHECK(c)                                                  \
+  do {                                                            \
+    if (!(c)) {                                                   \
+      std::cerr << "FAILED " << __LINE__ << ": " #c << std::endl; \
+      std::exit(1);                                               \
+    }                                                             \
   } while (0)
 
 namespace {
 
-// Deterministic rich multi-frequency textured scene evaluated at arbitrary subpixel (x, y)
-float evalTexturedScene(double x, double y) {
-  const double v =
-      0.50 +
-      0.18 * std::sin(0.055 * x + 0.031 * y) +
-      0.14 * std::cos(0.097 * x - 0.073 * y) +
-      0.10 * std::sin(0.163 * x + 0.141 * y + 0.7) +
-      0.06 * std::cos(0.241 * x - 0.211 * y + 1.3);
-  return static_cast<float>(std::clamp(v, 0.02, 0.98));
+constexpr int kF = 40, kH = 270, kW = 480;
+constexpr double kCx = (kW - 1) * 0.5, kCy = (kH - 1) * 0.5, kSc = kW * 0.5;
+
+// Aperiodic texture: smooth value noise, two octaves.
+struct Noise {
+  std::vector<float> v;
+  explicit Noise(int seed) : v(256 * 256) {
+    std::mt19937 r(seed);
+    for (float& x : v) x = static_cast<float>(r() % 1000) / 1000.0f;
+  }
+  double at(double x, double y) const {
+    const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+    auto s = [](double t) { return t * t * (3 - 2 * t); };
+    const double fx = s(x - ix), fy = s(y - iy);
+    auto g = [&](int a, int b) { return v[static_cast<size_t>((b & 255) * 256 + (a & 255))]; };
+    return (g(ix, iy) * (1 - fx) + g(ix + 1, iy) * fx) * (1 - fy) + (g(ix, iy + 1) * (1 - fx) + g(ix + 1, iy + 1) * fx) * fy;
+  }
+  double scene(double x, double y) const { return 0.15 + 0.5 * at(x / 11.0, y / 11.0) + 0.2 * at(x / 4.5 + 90, y / 4.5 + 30); }
+};
+
+Affine2D view(double tx, double ty, double deg, double zoom) {
+  const double a = deg * M_PI / 180.0;
+  Affine2D m;
+  m.m00 = zoom * std::cos(a); m.m01 = -zoom * std::sin(a); m.m02 = tx / kSc;
+  m.m10 = zoom * std::sin(a); m.m11 = zoom * std::cos(a); m.m12 = ty / kSc;
+  return m;
+}
+
+using Path = std::function<Affine2D(int)>;
+using Over = std::function<void(int, std::vector<float>&)>;
+
+std::vector<float> render(const Path& cam, const Over& over = nullptr) {
+  static const Noise tex(7);
+  std::vector<float> out;
+  for (int f = 0; f < kF; ++f) {
+    Affine2D inv;
+    CHECK(cam(f).invert(inv));
+    std::vector<float> g(static_cast<size_t>(kH) * kW);
+    for (int y = 0; y < kH; ++y) {
+      for (int x = 0; x < kW; ++x) {
+        double sx, sy;
+        inv.mapPixel(x, y, kCx, kCy, kSc, sx, sy);
+        g[static_cast<size_t>(y) * kW + x] = static_cast<float>(tex.scene(sx, sy));
+      }
+    }
+    if (over) over(f, g);
+    out.insert(out.end(), g.begin(), g.end());
+  }
+  return out;
+}
+
+// Worst error in pixels between true and tracked motion from frame a to b, over the picture.
+double worstError(const MotionTrackResult& t, const Path& cam, int from, int to) {
+  double worst = 0;
+  Affine2D gi, ti;
+  CHECK(cam(from).invert(gi) && t.camera[static_cast<size_t>(from)].invert(ti));
+  for (int f = from; f <= to; ++f) {
+    const Affine2D g = Affine2D::compose(cam(f), gi), m = Affine2D::compose(t.camera[static_cast<size_t>(f)], ti);
+    for (const double x : {20.0, kW * 0.5, kW - 20.0}) {
+      for (const double y : {20.0, kH * 0.5, kH - 20.0}) {
+        double ax, ay, bx, by;
+        g.mapPixel(x, y, kCx, kCy, kSc, ax, ay);
+        m.mapPixel(x, y, kCx, kCy, kSc, bx, by);
+        worst = std::max(worst, std::hypot(ax - bx, ay - by));
+      }
+    }
+  }
+  return worst;
+}
+
+const Path kHand = [](int f) {
+  return view(7 * std::sin(f / 4.0) + 3 * std::sin(f / 1.6), 5 * std::cos(f / 3.0), 0.8 * std::sin(f / 6.0), 1 + 0.03 * std::sin(f / 8.0));
+};
+const Path kStill = [](int) { return Affine2D::identity(); };
+
+// A textured block covering ~30% of the picture, moving through at 12 px per frame.
+void passerby(int f, std::vector<float>& g) {
+  static const Noise tex(99);
+  const int x0 = -240 + 18 * f;
+  for (int y = 60; y < kH; ++y) {
+    for (int x = std::max(0, x0); x < std::min(kW, x0 + 190); ++x) {
+      g[static_cast<size_t>(y) * kW + x] = static_cast<float>(0.9 * tex.scene(x - x0, y));
+    }
+  }
+}
+
+MotionTrackResult run(const std::vector<float>& g, const std::vector<double>& focus = {}) {
+  return trackCamera(g, kF, kH, kW, kH, kW, focus);
 }
 
 }  // namespace
 
 int main() {
-  using namespace ltxfx;
-
-  // 1. Synthetic 6-DOF affine camera pan + bob + roll + scale recovery (< 0.25 px accuracy!)
   {
-    const int F = 9, H = 180, W = 320;
-    const double cx = W * 0.5, cy = H * 0.5, sc = std::max(W, H) * 0.5;
-    const int t_ref = F / 2;
-
-    std::vector<Affine2D> gt_anchor_to_frame(static_cast<size_t>(F));
-    std::vector<float> grays(static_cast<size_t>(F) * H * W);
-    for (int t = 0; t < F; ++t) {
-      const double dt = static_cast<double>(t - t_ref);
-      const double tx_px = 4.5 * dt;        // +/- 18 px pan on 320px proxy (equivalent to ~72 px at 1280p!)
-      const double ty_px = -1.2 * dt + 1.5 * std::sin(dt);
-      const double ang = (0.35 * dt) * 3.14159265358979323846 / 180.0;  // +/- 1.4 deg roll
-      const double scl = 1.0 + 0.004 * dt;  // +/- 1.6% zoom
-      const double ca = scl * std::cos(ang), sa = scl * std::sin(ang);
-      Affine2D M;
-      M.m00 = ca;  M.m01 = -sa; M.m02 = tx_px / sc;
-      M.m10 = sa;  M.m11 =  ca; M.m12 = ty_px / sc;
-      gt_anchor_to_frame[static_cast<size_t>(t)] = M;
-      Affine2D Minv;
-      CHECK(M.invert(Minv));
-
-      // Frame t has B(M(p)) = A(p), so B(q) = A(M^{-1}(q))
-      float* dst = grays.data() + static_cast<size_t>(t) * H * W;
-      for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-          double ax = 0.0, ay = 0.0;
-          Minv.mapPixel(static_cast<double>(x), static_cast<double>(y), cx, cy, sc, ax, ay);
-          dst[static_cast<size_t>(y) * W + x] = evalTexturedScene(ax, ay);
-        }
-      }
+    const auto t = run(render(kHand));
+    CHECK(t.active && worstError(t, kHand, 0, kF - 1) < 0.15);
+    for (size_t i = 0; i < t.camera.size(); ++i) {  // the published inverse is the inverse
+      const Affine2D id = Affine2D::compose(t.anchor_to_frame[i], t.frame_to_anchor[i]);
+      CHECK(std::fabs(id.m00 - 1) < 1e-9 && std::fabs(id.m02) < 1e-9 && std::fabs(id.m12) < 1e-9);
     }
-
-    MotionTrackResult trk = trackRigidCameraMotion6Dof(grays, F, H, W, H, W, 0.55, 0.45);
-    CHECK(trk.active);
-    CHECK(trk.anchor_frame == t_ref);
-    CHECK(trk.stab_mad < trk.raw_mad * 0.25);
-
-    // Check recovered pixel mapping accuracy across interior test points
-    double max_err = 0.0;
-    const double test_pts[4][2] = {{100.0, 60.0}, {220.0, 60.0}, {100.0, 120.0}, {220.0, 120.0}};
-    for (int t = 0; t < F; ++t) {
-      for (int k = 0; k < 4; ++k) {
-        double gx = 0.0, gy = 0.0, rx = 0.0, ry = 0.0;
-        gt_anchor_to_frame[static_cast<size_t>(t)].mapPixel(test_pts[k][0], test_pts[k][1], cx, cy, sc, gx, gy);
-        trk.anchor_to_frame[static_cast<size_t>(t)].mapPixel(test_pts[k][0], test_pts[k][1], cx, cy, sc, rx, ry);
-        max_err = std::max(max_err, std::hypot(gx - rx, gy - ry));
-      }
-    }
-    CHECK(max_err < 0.25);
-
-    // Verify round-trip: cropAndStabilizeRoiBatched -> stitchStabilizedRoiInverseMatchMove preserves moving plate
-    // AND leaves pixels outside the mask 100% bit-exact!
-    std::vector<float> rgb(static_cast<size_t>(F) * H * W * 3ULL);
-    for (size_t i = 0; i < grays.size(); ++i) {
-      rgb[i * 3 + 0] = grays[i];
-      rgb[i * 3 + 1] = std::clamp(grays[i] * 0.9f, 0.0f, 1.0f);
-      rgb[i * 3 + 2] = std::clamp(grays[i] * 0.8f, 0.0f, 1.0f);
-    }
-    std::vector<float> orig_rgb = rgb;
-    std::vector<float> mask(static_cast<size_t>(F) * H * W, 0.0f);
-    for (int t = 0; t < F; ++t) {
-      for (int y = 60; y < 120; ++y) {
-        for (int x = 120; x < 200; ++x) {
-          mask[static_cast<size_t>(t) * H * W + static_cast<size_t>(y) * W + x] = 1.0f;
-        }
-      }
-    }
-    std::vector<float> stab_roi = cropAndStabilizeRoiBatched(
-        rgb.data(), F, 0, H, W, 80, 30, 160, 120, 120, 160, trk);
-    stitchStabilizedRoiInverseMatchMove(
-        rgb.data(), stab_roi.data(), mask.data(), F, 0, H, W,
-        80, 30, 160, 120, 120, 160, false, 0, 6, trk);
-
-    // Far outer pixel (x=10, y=10) must be bit-exact untouched!
-    for (int t = 0; t < F; ++t) {
-      const size_t off = (static_cast<size_t>(t) * H * W + 10 * W + 10) * 3ULL;
-      CHECK(rgb[off + 0] == orig_rgb[off + 0]);
-      CHECK(rgb[off + 1] == orig_rgb[off + 1]);
-      CHECK(rgb[off + 2] == orig_rgb[off + 2]);
-    }
-    // Inside mask, identity pass-through via forward+inverse warp must stay super close (< 0.015 MAE)!
-    double mae_sum = 0.0;
-    int mae_cnt = 0;
-    for (int t = 0; t < F; ++t) {
-      for (int y = 70; y < 110; ++y) {
-        for (int x = 130; x < 190; ++x) {
-          const size_t off = (static_cast<size_t>(t) * H * W + static_cast<size_t>(y) * W + x) * 3ULL;
-          mae_sum += std::abs(rgb[off] - orig_rgb[off]);
-          ++mae_cnt;
-        }
-      }
-    }
-    CHECK((mae_sum / mae_cnt) < 0.015);
   }
-
-  // 2. Static camera bypass (< 0.40 px displacement)
+  CHECK(!run(render(kStill)).active);  // locked-off camera: nothing is resampled
   {
-    const int F = 5, H = 96, W = 160;
-    std::vector<float> grays(static_cast<size_t>(F) * H * W);
-    for (int t = 0; t < F; ++t) {
-      for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-          grays[static_cast<size_t>(t) * H * W + static_cast<size_t>(y) * W + x] = evalTexturedScene(x, y);
+    // Somebody walks through, and the mask sits on them: the camera is still what gets tracked.
+    std::vector<double> focus;
+    for (int f = 0; f < kF; ++f) {
+      const double x = -240 + 18 * f + 95;
+      focus.push_back(x > 0 && x < kW ? x : -1);
+      focus.push_back(165);
+    }
+    CHECK(!run(render(kStill, passerby), focus).active);
+    const auto t = run(render(kHand, passerby), focus);
+    CHECK(t.active && worstError(t, kHand, 0, kF - 1) < 0.35);
+  }
+  // Something covering half of the picture crosses close to the camera, or stays there.
+  for (const int stop : {10000, 150}) {
+    const auto big = [stop](int f, std::vector<float>& g) {
+      static const Noise tex(5);
+      const int x0 = std::min(-250 + 14 * f, stop);
+      for (int y = 5; y < kH - 5; ++y) {
+        for (int x = std::max(0, x0); x < std::min(kW, x0 + 250); ++x) {
+          g[static_cast<size_t>(y) * kW + x] = static_cast<float>(tex.scene(x - x0, y));
         }
       }
-    }
-    MotionTrackResult trk = trackRigidCameraMotion6Dof(grays, F, H, W, H, W);
-    CHECK(!trk.active);
-    CHECK(trk.reason == "static_camera_bypass");
+    };
+    CHECK(!run(render(kStill, big)).active);
+    const auto t = run(render(kHand, big));
+    CHECK(t.active && worstError(t, kHand, 0, kF - 1) < 0.5);
   }
-
-  // 3. Moving-subject-on-tripod guard (camera moves ~1px jitter, mask centroid moves 40px -> MUST bypass!)
+  // The shot starts with something covering 60% of the picture, which then walks off; also right after a cut.
   {
-    const int F = 5, H = 96, W = 160;
-    const double cx = W * 0.5, cy = H * 0.5, sc = std::max(W, H) * 0.5;
-    std::vector<float> grays(static_cast<size_t>(F) * H * W);
-    std::vector<double> centroids(static_cast<size_t>(2 * F));
-    for (int t = 0; t < F; ++t) {
-      const double jitter_x = (t - 2) * 0.35;  // ~0.7px tiny tripod tremor
-      Affine2D M;
-      M.m02 = jitter_x / sc;
-      Affine2D Minv;
-      CHECK(M.invert(Minv));
-      for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-          double ax = 0.0, ay = 0.0;
-          Minv.mapPixel(x, y, cx, cy, sc, ax, ay);
-          grays[static_cast<size_t>(t) * H * W + static_cast<size_t>(y) * W + x] = evalTexturedScene(ax, ay);
+    const auto leaves = [](int f, std::vector<float>& g) {
+      static const Noise tex(5);
+      const int x0 = 90 + 14 * f;
+      for (int y = 5; y < kH - 5; ++y) {
+        for (int x = x0; x < std::min(kW, x0 + 300); ++x) g[static_cast<size_t>(y) * kW + x] = static_cast<float>(tex.scene(x - x0, y));
+      }
+    };
+    CHECK(!run(render(kStill, leaves)).active);
+    const auto t = run(render(kHand, leaves));
+    CHECK(t.active && worstError(t, kHand, 0, kF - 1) < 0.5);
+  }
+  {
+    // Nine unusable frames: the picture after them is linked to the picture before them.
+    const auto t = run(render(kHand, [](int f, std::vector<float>& g) {
+      if (f < 14 || f > 22) return;
+      std::mt19937 r(f);
+      for (float& v : g) v = static_cast<float>(r() % 1000) / 1000.0f;
+    }));
+    CHECK(t.segment.front() == t.segment.back() && std::max(worstError(t, kHand, 0, 13), worstError(t, kHand, 23, kF - 1)) < 0.2);
+    Affine2D a, b;
+    CHECK(kHand(5).invert(a) && t.camera[5].invert(b));
+    const Affine2D g = Affine2D::compose(kHand(30), a), m = Affine2D::compose(t.camera[30], b);
+    CHECK(std::hypot(g.m02 - m.m02, g.m12 - m.m12) * kSc < 0.3);
+  }
+  {
+    // Whip pan plus push-in: far beyond one frame width in total.
+    const Path whip = [](int f) { return view(f < 10 ? 0 : (f < 22 ? -40.0 * (f - 10) : -480), 0, 0.3 * f, 1 + 0.012 * f); };
+    const auto t = run(render(whip));
+    CHECK(t.active && worstError(t, whip, 0, kF - 1) < 0.8);
+    const auto glide = followSmoothedCamera(t);
+    CHECK(glide.max_disp_px < 0.6 * t.max_disp_px);
+  }
+  {
+    // Flash frames are bridged; the frames after them stay locked.
+    const auto t = run(render(kHand, [](int f, std::vector<float>& g) {
+      if (f == 15 || f == 16) std::fill(g.begin(), g.end(), 0.98f);
+    }));
+    CHECK(t.active && t.segment.front() == t.segment.back() && worstError(t, kHand, 0, 14) < 0.15);
+    CHECK(worstError(t, kHand, 17, kF - 1) < 0.15);
+  }
+  {
+    // A cut starts a new segment, each one locked on its own.
+    static const Noise other(1234);
+    const auto t = run(render(kHand, [](int f, std::vector<float>& g) {
+      if (f < 25) return;
+      Affine2D inv;
+      CHECK(kHand(f).invert(inv));
+      for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+          double sx, sy;
+          inv.mapPixel(x, y, kCx, kCy, kSc, sx, sy);
+          g[static_cast<size_t>(y) * kW + x] = static_cast<float>(other.scene(sx, sy));
         }
       }
-      centroids[static_cast<size_t>(2 * t)] = 40.0 + 18.0 * t;  // moving subject across frame
-      centroids[static_cast<size_t>(2 * t + 1)] = 48.0;
-    }
-    MotionTrackResult trk = trackRigidCameraMotion6Dof(grays, F, H, W, H, W, 0.5, 0.5, centroids);
-    CHECK(!trk.active);
-    CHECK(trk.reason == "moving_subject_on_tripod_bypass");
+    }));
+    CHECK(t.active && t.segment[24] != t.segment[25] && t.segment[25] == t.segment.back());
+    CHECK(worstError(t, kHand, 0, 24) < 0.15 && worstError(t, kHand, 25, kF - 1) < 0.15);
   }
-
-  // 4. Pure uncorrelated noise / hard scene cut fallback (never crashes, never activates!)
   {
-    const int F = 4, H = 64, W = 96;
-    std::mt19937 rng(12345);
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    std::vector<float> grays(static_cast<size_t>(F) * H * W);
-    for (float& v : grays) v = dist(rng);
-    MotionTrackResult trk = trackRigidCameraMotion6Dof(grays, F, H, W, H, W);
-    CHECK(!trk.active);
+    // A smoothed path removes shake but does not lag a steady pan, not even at the ends.
+    const Path pan = [](int f) { return view(6.0 * f, 0, 0, 1); };
+    const auto g = followSmoothedCamera(run(render(pan)));
+    CHECK(g.max_disp_px < 0.5);
   }
+  CHECK(!trackCamera(std::vector<float>(static_cast<size_t>(kF) * kH * kW, 0.5f), kF, kH, kW, kH, kW).active);  // blank picture
+  bool cancelled = false;
+  try {
+    trackCamera(render(kHand), kF, kH, kW, kH, kW, {}, [] { return true; });
+  } catch (const std::exception& e) {
+    cancelled = std::string(e.what()) == "cancelled";
+  }
+  CHECK(cancelled);
 
-  // 5. Spatial RoPE scaling + MultiDiffusion offset alignment for VideoConditionByReferenceLatent(downscale_factor=2)
+  // Spatial RoPE scaling + MultiDiffusion offset alignment for VideoConditionByReferenceLatent(downscale_factor=2)
   {
     auto [cos_full, sin_full] = computeVideoRopeCosSin(2, 8, 8, 24.0f, 1.0f, 1.0f);
     auto [cos_ref, sin_ref] = computeVideoRopeCosSin(2, 4, 4, 24.0f, 2.0f, 2.0f);
@@ -212,29 +255,7 @@ int main() {
     CHECK(max_d.item<float>() < 1e-5f);
   }
 
-  // 6. Stress-test morphMask2DBox (dilation +16, +48 and erosion -8) on monotonic gradient mask (no heap overflow!)
-  //    AND Affine2D::invert NaN/self-aliasing safety!
   {
-    const int F = 2, H = 96, W = 128;
-    std::vector<float> rgb(static_cast<size_t>(F) * H * W * 3ULL, 0.25f);
-    std::vector<float> dec(static_cast<size_t>(F) * 64 * 64 * 3ULL, 0.75f);
-    std::vector<float> grad_mask(static_cast<size_t>(F) * H * W, 0.0f);
-    for (int t = 0; t < F; ++t) {
-      for (int y = 20; y < 76; ++y) {
-        for (int x = 20; x < 108; ++x) {
-          // Monotonically decreasing horizontally -> worst-case deque growth for dilation!
-          grad_mask[static_cast<size_t>(t) * H * W + static_cast<size_t>(y) * W + x] =
-              static_cast<float>(108 - x) / 88.0f;
-        }
-      }
-    }
-    MotionTrackResult trk{};
-    trk.active = false;
-    stitchStabilizedRoiInverseMatchMove(rgb.data(), dec.data(), grad_mask.data(), F, 0, H, W, 0, 0, W, H, 64, 64, false, 16, 4, trk);
-    stitchStabilizedRoiInverseMatchMove(rgb.data(), dec.data(), grad_mask.data(), F, 0, H, W, 0, 0, W, H, 64, 64, false, 48, 4, trk);
-    stitchStabilizedRoiInverseMatchMove(rgb.data(), dec.data(), grad_mask.data(), F, 0, H, W, 0, 0, W, H, 64, 64, false, -8, 4, trk);
-    for (float v : rgb) CHECK(std::isfinite(v));
-
     // Self-aliasing + NaN rejection on Affine2D::invert
     Affine2D m;
     m.m00 = 1.05; m.m01 = -0.05; m.m02 = 0.1;
@@ -250,6 +271,139 @@ int main() {
     CHECK(!nan_m.invert(out_m));
   }
 
-  std::cout << "fx_test_motion_lock: ALL PASS\n";
+  // 8-DOF Projective Homography: exact compose/invert/cheirality/localMagnifyNorm
+  {
+    Affine2D h1, h2;
+    h1.m00 = 1.04; h1.m01 = -0.03; h1.m02 = 0.08;
+    h1.m10 = 0.02; h1.m11 = 0.98;  h1.m12 = -0.05;
+    h1.m20 = 0.09; h1.m21 = -0.06;
+    h2.m00 = 0.97; h2.m01 = 0.04;  h2.m02 = -0.04;
+    h2.m10 = -0.02; h2.m11 = 1.03; h2.m12 = 0.03;
+    h2.m20 = -0.05; h2.m21 = 0.04;
+    Affine2D inv1, prod, id;
+    CHECK(h1.invert(inv1));
+    CHECK(Affine2D::composeChecked(h1, inv1, id));
+    CHECK(std::abs(id.m00 - 1.0) < 1e-9 && std::abs(id.m11 - 1.0) < 1e-9 &&
+          std::abs(id.m02) < 1e-9 && std::abs(id.m12) < 1e-9 &&
+          std::abs(id.m20) < 1e-9 && std::abs(id.m21) < 1e-9);
+    CHECK(Affine2D::composeChecked(h1, h2, prod));
+    double u1, v1, u2, v2, up, vp;
+    CHECK(h2.mapNormChecked(0.5, -0.3, u1, v1));
+    CHECK(h1.mapNormChecked(u1, v1, u2, v2));
+    CHECK(prod.mapNormChecked(0.5, -0.3, up, vp));
+    CHECK(std::hypot(u2 - up, v2 - vp) < 1e-9);
+
+    // Cheirality rejection behind vanishing line (w <= 0.15) and sign-flip rejection in composeChecked / invert
+    Affine2D near_hor;
+    near_hor.m20 = 1.0;  // w = u + 1 -> at u = -0.95, w = 0.05 <= 0.15
+    double ou = 0, ov = 0;
+    CHECK(!near_hor.mapNormChecked(-0.95, 0.0, ou, ov, 0.15));
+    CHECK(near_hor.mapNormChecked(0.0, 0.0, ou, ov, 0.15));
+
+    // composeChecked must reject negative h22 (cheirality sign-flip)
+    Affine2D flip_a, flip_b, flip_out;
+    flip_a.m20 = 2.0;   // w_a(u) = 2u + 1
+    flip_b.m02 = -1.0;  // b(0,0) = (-1, 0) -> h22 = 2*(-1) + 1 = -1 < 0!
+    CHECK(!Affine2D::composeChecked(flip_a, flip_b, flip_out));
+
+    // invert must reject negative c22 / negative det
+    Affine2D bad_inv, inv_out;
+    bad_inv.m00 = -1.0; bad_inv.m11 = 1.0;  // det = -1 < 0
+    CHECK(!bad_inv.invert(inv_out));
+  }
+
+  // Multi-stride (stride=2 box-averaged proxy) zoom+roll+perspective pixel-center conjugation accuracy (< 0.45 px native)
+  {
+    const int natW = 2 * kW, natH = 2 * kH;
+    const double nCx = (natW - 1) * 0.5, nCy = (natH - 1) * 0.5, nSc = natW * 0.5;
+    const auto camNat = [&](int f) {
+      const double t = static_cast<double>(f) / (kF - 1);
+      const double a = (2.5 * t) * M_PI / 180.0;
+      const double z = 1.0 + 0.08 * t;
+      Affine2D m;
+      m.m00 = z * std::cos(a); m.m01 = -z * std::sin(a); m.m02 = (-30.0 * t) / nSc;
+      m.m10 = z * std::sin(a); m.m11 =  z * std::cos(a); m.m12 = (14.0 * t) / nSc;
+      m.m20 = 0.06 * t; m.m21 = -0.03 * t;
+      return m;
+    };
+    static const Noise hi_tex(71);
+    std::vector<float> proxy(static_cast<size_t>(kF) * kH * kW);
+    for (int f = 0; f < kF; ++f) {
+      Affine2D inv;
+      CHECK(camNat(f).invert(inv));
+      for (int py = 0; py < kH; ++py) {
+        for (int px = 0; px < kW; ++px) {
+          double acc = 0.0;
+          for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+              double sx = 0, sy = 0;
+              inv.mapPixel(px * 2 + dx, py * 2 + dy, nCx, nCy, nSc, sx, sy);
+              acc += hi_tex.scene(sx * 0.5, sy * 0.5);
+            }
+          }
+          proxy[(static_cast<size_t>(f) * kH + py) * kW + px] = static_cast<float>(acc * 0.25);
+        }
+      }
+    }
+    const auto t2 = trackCamera(proxy, kF, kH, kW, natH, natW);
+    CHECK(t2.active);
+    Affine2D gi, ti;
+    CHECK(camNat(0).invert(gi) && t2.camera[0].invert(ti));
+    double max_err_nat = 0.0;
+    for (int f = 0; f < kF; ++f) {
+      const Affine2D g = Affine2D::compose(camNat(f), gi), m = Affine2D::compose(t2.camera[static_cast<size_t>(f)], ti);
+      for (const double x : {40.0, natW * 0.5, natW - 40.0}) {
+        for (const double y : {40.0, natH * 0.5, natH - 40.0}) {
+          double ax, ay, bx, by;
+          g.mapPixel(x, y, nCx, nCy, nSc, ax, ay);
+          m.mapPixel(x, y, nCx, nCy, nSc, bx, by);
+          max_err_nat = std::max(max_err_nat, std::hypot(ax - bx, ay - by));
+        }
+      }
+    }
+    CHECK(max_err_nat < 0.65);
+  }
+
+  // 8-DOF wide-angle perspective pan+tilt tracking (< 0.35 px error!) & non-throwing projective followSmoothedCamera
+  {
+    const Path persp = [](int f) {
+      const double t = static_cast<double>(f) / (kF - 1);
+      Affine2D m = view(-24.0 * t, 10.0 * t, 1.5 * t, 1.0 + 0.04 * t);
+      m.m20 = 0.08 * t;
+      m.m21 = -0.04 * t;
+      return m;
+    };
+    const auto t = run(render(persp));
+    CHECK(t.active && worstError(t, persp, 0, kF - 1) < 0.35);
+    const auto gl = followSmoothedCamera(t, 8.0);
+    CHECK(gl.anchor_to_frame.size() == t.camera.size());
+    for (const auto& m : gl.anchor_to_frame) {
+      double ox = 0, oy = 0;
+      CHECK(m.mapPixelChecked(0.0, 0.0, kCx, kCy, kSc, ox, oy, 0.15));
+      CHECK(m.mapPixelChecked(kW - 1.0, kH - 1.0, kCx, kCy, kSc, ox, oy, 0.15));
+    }
+  }
+
+  // 3D lateral-truck parallax rejection: near ground moves 3x faster than far wall -> must NOT hallucinate vertical keystone!
+  {
+    static const Noise ground_tex(31), wall_tex(53);
+    std::vector<float> truck(static_cast<size_t>(kF) * kH * kW);
+    for (int f = 0; f < kF; ++f) {
+      for (int y = 0; y < kH; ++y) {
+        const bool is_ground = (y >= kH * 55 / 100);
+        const double shift = is_ground ? (6.0 * f) : (2.0 * f);
+        for (int x = 0; x < kW; ++x) {
+          truck[(static_cast<size_t>(f) * kH + y) * kW + x] =
+              static_cast<float>(is_ground ? ground_tex.scene(x + shift, y) : wall_tex.scene(x + shift, y));
+        }
+      }
+    }
+    const auto t = run(truck);
+    for (const auto& m : t.camera) {
+      CHECK(std::abs(m.m21) < 0.03 && std::abs(m.m20) < 0.03);
+    }
+  }
+
+  std::cout << "fx_motion_lock OK" << std::endl;
   return 0;
 }

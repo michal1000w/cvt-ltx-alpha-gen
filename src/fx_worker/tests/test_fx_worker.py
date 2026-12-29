@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,10 +18,13 @@ WORKER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKER_DIR))
 
 from fx_enhance_cli import detect_edit_intent, deterministic_expand
+import fx_job
 from fx_prompt import (
+    FX_SOURCE_FILENAME,
     FX_UNCOND_FILENAME,
     _sweep_prompt_cache_locked,
     analyze_scene_telemetry,
+    ensure_fx_source_embedding,
     ensure_fx_uncond_embedding,
     sanitize_prompt_text,
 )
@@ -27,6 +32,7 @@ from ltxfx_worker.cache import compute_thumb_4ch, frame_cache_key, sweep_frame_c
 from ltxfx_worker.oslayer import is_valid_hex_id
 from ltxfx_worker.transport import (
     clamp_fx_chunk_frames,
+    fx_chunk_overlap,
     endpoint_exact_cosine_weight,
     plan_fx_chunks,
     read_ltxf_fp16,
@@ -87,6 +93,16 @@ class TestFxWorker(unittest.TestCase):
         self.assertEqual(clamp_fx_chunk_frames(0, 2160, 3840), 33)
         self.assertEqual(clamp_fx_chunk_frames(0, 1080, 1920), 73)
 
+        for length in (17, 33, 73, 121):
+            self.assertEqual(fx_chunk_overlap(length, False), 9)
+            ov = fx_chunk_overlap(length, True)
+            self.assertEqual((ov % 8, (length - ov) % 8), (1, 0))  # whole latent groups on both sides
+            for total in range(1, 300):
+                plan = plan_fx_chunks(total, length, overlap=ov)
+                self.assertEqual(plan[-1]["start"] + plan[-1]["length"], total)
+                self.assertTrue(all(c["length"] > c["overlap"] for c in plan))
+                self.assertTrue(all(a["length"] >= a["overlap"] + b["overlap"] - (a["start"] + a["length"] - b["start"]) for a, b in zip(plan, plan[1:])))
+
         chunks = plan_fx_chunks(41, 17, 9)
         self.assertEqual(len(chunks), 4)
         self.assertEqual(chunks[0], {"start": 0, "length": 17, "overlap": 0})
@@ -116,6 +132,65 @@ class TestFxWorker(unittest.TestCase):
             # Force sweep with tiny limit: prompt-cache must NEVER be touched!
             sweep_frame_cache(root, 0.000001)
             self.assertTrue(emb.exists())
+
+    def test_source_embedding_is_cached_and_kept(self) -> None:
+        from fx_prompt import FX_SOURCE_PROMPT
+        self.assertEqual(FX_SOURCE_FILENAME, "emb_fx_source_v2.safetensors")
+        self.assertNotIn("plain natural light", FX_SOURCE_PROMPT.lower())
+        self.assertNotIn("clear still air", FX_SOURCE_PROMPT.lower())
+        with tempfile.TemporaryDirectory() as td:
+            pc = Path(td) / "prompt-cache"
+            pc.mkdir()
+            src = pc / FX_SOURCE_FILENAME
+            src.write_bytes(b"S" * 4096)
+            os.utime(src, (1_000_000_000, 1_000_000_000))
+            _sweep_prompt_cache_locked(pc, max_bytes=1024)
+            args = dict(model_dir=Path(td) / "no_model", prompt_cache_dir=pc, worker_dir=WORKER_DIR,
+                        sock_path=Path(td) / "none.sock", is_cancelled=lambda: False)
+            self.assertEqual(ensure_fx_source_embedding(**args), src)
+
+    def test_engine_build_id_follows_the_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "engine"
+            exe.write_bytes(b"a" * 10)
+            first = fx_job.engine_build_id(exe)
+            self.assertEqual(first, fx_job.engine_build_id(exe))
+            exe.write_bytes(b"b" * 11)
+            self.assertNotEqual(first, fx_job.engine_build_id(exe))
+
+    def test_busy_daemon_is_waited_for_and_cancellable(self) -> None:
+        class Progress:
+            stop = False
+
+            def cancelled(self):
+                return self.stop
+
+            def log(self, _m):
+                pass
+
+            def update(self, **_k):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            sock = Path(td) / "e.sock"
+            self.assertFalse(fx_job._wait_for_daemon(sock, Progress()))  # no daemon at all
+            # Another process holds the daemon lock for a moment and never answers a ping.
+            code = ("import fcntl,sys,time;f=open(sys.argv[1],'w');fcntl.lockf(f,fcntl.LOCK_EX);"
+                    "print('held',flush=True);time.sleep(1.2)")
+            child = subprocess.Popen([sys.executable, "-c", code, str(sock) + ".lock"], stdout=subprocess.PIPE)
+            try:
+                child.stdout.readline()
+                self.assertTrue(fx_job._daemon_lock_held(sock))
+                cancelled = Progress()
+                cancelled.stop = True
+                with self.assertRaises(RuntimeError):
+                    fx_job._wait_for_daemon(sock, cancelled)
+                t0 = time.monotonic()
+                self.assertFalse(fx_job._wait_for_daemon(sock, Progress()))
+                self.assertGreater(time.monotonic() - t0, 0.5)
+            finally:
+                child.wait()
+                child.stdout.close()
 
     def test_prompt_cache_uncond_protection_and_symlink_safety(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -251,6 +326,48 @@ class TestFxWorker(unittest.TestCase):
         self.assertNotIn("replace the clock tower", r_out.lower())
         self.assertIn("clean plate", rm_out.lower())
         self.assertNotIn("pedestrians", rm_out.lower())
+
+    def test_cancel_during_daemon_unload_never_spawns_popen(self) -> None:
+        from unittest import mock
+        import fx_job
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sock = root / "fx.sock"
+            meta = Path(str(sock) + ".json")
+            eng = root / "ltxfx_engine"
+            eng.write_bytes(b"bin")
+            meta.write_text(json.dumps({
+                "model_dir": str(root / "old_models"),
+                "staging_dir": str(root / "stage"),
+                "prompt_cache_dir": str(root / "pc"),
+                "engine_id": "stale-id",
+            }), encoding="utf-8")
+
+            cancelled = {"v": False}
+
+            class FakeProgress:
+                def cancelled(self): return cancelled["v"]
+                def log(self, _m): pass
+                def update(self, **_kw): pass
+
+            def fake_unload(_sock, _is_cancelled):
+                cancelled["v"] = True
+
+            with mock.patch.object(fx_job, "_wait_for_daemon", return_value=True), \
+                 mock.patch.object(fx_job, "_unload_daemon", side_effect=fake_unload), \
+                 mock.patch.object(fx_job.subprocess, "Popen") as mock_popen:
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    fx_job.ensure_engine_daemon(
+                        engine_bin=eng,
+                        sock_path=sock,
+                        model_dir=root / "models",
+                        staging_dir=root / "stage",
+                        prompt_cache_dir=root / "pc",
+                        log_path=root / "fx.log",
+                        progress=FakeProgress(),
+                    )
+                mock_popen.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
 
 #include "ltxfx/metal_kernels.h"
 #include "ltxfx/motion_lock.h"
+#include "ltxfx/region_canvas.h"
 #include "ltxfx/transport.h"
 
 namespace ltxfx {
@@ -136,27 +137,6 @@ std::string makeFileStatKey(const std::string& path) {
   return os.str();
 }
 
-struct RoiBox {
-  int x0 = 0;
-  int y0 = 0;
-  int x1 = 0;
-  int y1 = 0;
-  int w() const { return x1 - x0; }
-  int h() const { return y1 - y0; }
-  bool valid() const { return x1 > x0 && y1 > y0; }
-  bool operator==(const RoiBox& o) const {
-    return x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1;
-  }
-};
-
-struct AdaptiveRoiResult {
-  bool has_active = false;
-  bool use_roi_zoom = false;
-  RoiBox box{};
-  int raw_bw = 0;
-  int raw_bh = 0;
-};
-
 // Fast O(1)/pixel 2-pass separable box blur on a single (h, w) float32 mask frame (in-place, caller-owned scratch).
 void boxFeatherMask2Pass(
     float* mask,
@@ -199,236 +179,6 @@ void boxFeatherMask2Pass(
   }
 }
 
-// Helper: accumulate active mask bounds into [min_x, max_x, min_y, max_y]
-// When track is non-null and active, maps each frame's mask bbox corners into anchor-stabilized coordinates
-// so every masked pixel on every moving frame lands cleanly inside the stabilized anchor ROI!
-void accumulateMaskBounds(
-    const std::vector<float>& mask_fhw,
-    int F,
-    int orig_h,
-    int orig_w,
-    bool invert_mask,
-    int& min_x,
-    int& max_x,
-    int& min_y,
-    int& max_y,
-    const MotionTrackResult* track = nullptr,
-    int chunk_start = 0) {
-  const size_t frame_px = static_cast<size_t>(orig_h) * static_cast<size_t>(orig_w);
-  const bool use_track = (track != nullptr && track->active && !track->frame_to_anchor.empty());
-  const double cx = orig_w * 0.5, cy = orig_h * 0.5;
-  const double sc = static_cast<double>(std::max(orig_w, orig_h)) * 0.5;
-
-  for (int f = 0; f < F; ++f) {
-    const float* m = mask_fhw.data() + static_cast<size_t>(f) * frame_px;
-    int f_min_x = orig_w, f_max_x = -1, f_min_y = orig_h, f_max_y = -1;
-    for (int y = 0; y < orig_h; ++y) {
-      const float* row = m + static_cast<size_t>(y) * orig_w;
-      for (int x = 0; x < orig_w; ++x) {
-        float v = row[x];
-        if (!std::isfinite(v)) v = 0.0f;
-        v = std::clamp(v, 0.0f, 1.0f);
-        if (invert_mask) v = 1.0f - v;
-        if (v >= 0.10f) {
-          if (x < f_min_x) f_min_x = x;
-          if (x > f_max_x) f_max_x = x;
-          if (y < f_min_y) f_min_y = y;
-          if (y > f_max_y) f_max_y = y;
-        }
-      }
-    }
-    if (f_max_x < f_min_x || f_max_y < f_min_y) continue;
-    if (!use_track) {
-      min_x = std::min(min_x, f_min_x);
-      max_x = std::max(max_x, f_max_x);
-      min_y = std::min(min_y, f_min_y);
-      max_y = std::max(max_y, f_max_y);
-    } else {
-      const int gf = std::clamp(chunk_start + f, 0, static_cast<int>(track->frame_to_anchor.size()) - 1);
-      const Affine2D& Minv = track->frame_to_anchor[static_cast<size_t>(gf)];
-      const double corners[4][2] = {
-          {static_cast<double>(f_min_x), static_cast<double>(f_min_y)},
-          {static_cast<double>(f_max_x), static_cast<double>(f_min_y)},
-          {static_cast<double>(f_min_x), static_cast<double>(f_max_y)},
-          {static_cast<double>(f_max_x), static_cast<double>(f_max_y)},
-      };
-      for (int c = 0; c < 4; ++c) {
-        double ax = 0.0, ay = 0.0;
-        Minv.mapPixel(corners[c][0], corners[c][1], cx, cy, sc, ax, ay);
-        const int ix = std::clamp(static_cast<int>(std::lround(ax)), 0, orig_w - 1);
-        const int iy = std::clamp(static_cast<int>(std::lround(ay)), 0, orig_h - 1);
-        min_x = std::min(min_x, ix);
-        max_x = std::max(max_x, ix);
-        min_y = std::min(min_y, iy);
-        max_y = std::max(max_y, iy);
-      }
-    }
-  }
-}
-
-AdaptiveRoiResult buildAdaptiveRoiFromBounds(
-    int min_x,
-    int max_x,
-    int min_y,
-    int max_y,
-    int orig_h,
-    int orig_w,
-    int guide_expand_px) {
-  AdaptiveRoiResult res{};
-  if (orig_w < 64 || orig_h < 64 || max_x < min_x || max_y < min_y) {
-    return res;
-  }
-
-  res.has_active = true;
-  res.raw_bw = max_x - min_x + 1;
-  res.raw_bh = max_y - min_y + 1;
-
-  // Expand mask union bbox by guide_expand + feather margin
-  const int pad = std::max(0, guide_expand_px) + 16;
-  const int bx0 = std::max(0, min_x - pad);
-  const int by0 = std::max(0, min_y - pad);
-  const int bx1 = std::min(orig_w, max_x + 1 + pad);
-  const int by1 = std::min(orig_h, max_y + 1 + pad);
-  const int bw = bx1 - bx0;
-  const int bh = by1 - by0;
-
-  const double frame_area = std::max(1.0, static_cast<double>(orig_w) * static_cast<double>(orig_h));
-  const double bbox_area_frac = (static_cast<double>(bw) * static_cast<double>(bh)) / frame_area;
-  if (bbox_area_frac >= 0.55) {
-    return res;
-  }
-
-  // 1.55x context box with healthy minimum side so LTX-2.5 sees rich surrounding context
-  // while tightly zooming small/medium masks for maximum latent density & speed!
-  const int min_side = std::min(std::min(orig_w, orig_h), std::max(288, std::min(orig_w, orig_h) / 2));
-  int rw = std::clamp(std::max(min_side, static_cast<int>(std::lround(bw * 1.55))), 64, orig_w);
-  int rh = std::clamp(std::max(min_side, static_cast<int>(std::lround(bh * 1.55))), 64, orig_h);
-  // Prevent extreme skinny aspect ratios inside the zoomed ROI
-  if (rw > rh * 2 + rh / 2) rh = std::min(orig_h, std::max(rh, rw / 2));
-  if (rh > rw * 2 + rw / 2) rw = std::min(orig_w, std::max(rw, rh / 2));
-
-  // Reject ROI-Zoom if expanded ROI covers >= 62% of frame (prevents giant-ROI zoom-out on 4K/8K!)
-  // or if aspect ratio still exceeds 3.5:1 (protects DiffVAE kStageMinH=7 floor on ultra-panoramas!).
-  const double roi_area_frac = (static_cast<double>(rw) * static_cast<double>(rh)) / frame_area;
-  if ((rw >= orig_w && rh >= orig_h) || roi_area_frac >= 0.62 ||
-      static_cast<double>(std::max(rw, rh)) > 3.5 * static_cast<double>(std::min(rw, rh))) {
-    return res;
-  }
-
-  const int cx = (bx0 + bx1) / 2;
-  const int cy = (by0 + by1) / 2;
-  int rx0 = std::clamp(cx - rw / 2, 0, orig_w - rw);
-  int ry0 = std::clamp(cy - rh / 2, 0, orig_h - rh);
-  res.use_roi_zoom = true;
-  res.box = RoiBox{rx0, ry0, rx0 + rw, ry0 + rh};
-  return res;
-}
-
-// Compute Adaptive ROI-Context Zoom box around active GuideMask union across chunk frames.
-// Avoids even-dim clamping on native ROI dims (zero 1px strip on odd inputs) and guards against
-// giant-ROI zoom-out (>= 62% of frame) and ultra-panoramic aspect ratios (> 3.5:1 -> DiffVAE safe).
-AdaptiveRoiResult computeAdaptiveMaskRoi(
-    const std::vector<float>& mask_fhw,
-    int F,
-    int orig_h,
-    int orig_w,
-    bool invert_mask,
-    int guide_expand_px,
-    const MotionTrackResult* track = nullptr,
-    int chunk_start = 0) {
-  if (orig_w < 64 || orig_h < 64 || F <= 0) return AdaptiveRoiResult{};
-  int min_x = orig_w, min_y = orig_h, max_x = -1, max_y = -1;
-  accumulateMaskBounds(mask_fhw, F, orig_h, orig_w, invert_mask, min_x, max_x, min_y, max_y, track, chunk_start);
-  return buildAdaptiveRoiFromBounds(min_x, max_x, min_y, max_y, orig_h, orig_w, guide_expand_px);
-}
-
-// Compute fast, crisp working resolution for an Adaptive ROI crop:
-// - 768px max side on <= 1080p inputs; up to 960px on 4K/8K inputs when ROI > 768px (preserves sharpness!).
-// - Enforces min >= 224px (DiffVAE kStageMinH=7 safe) and even dimensions.
-std::pair<int, int> computeRoiWorkingResolution(int rh, int rw, int orig_h, int orig_w) {
-  const int cur_max = std::max(rh, rw);
-  const int cur_min = std::min(rh, rw);
-  const double target_max = (std::max(orig_h, orig_w) > 2048 && cur_max > 768) ? 960.0 : 768.0;
-  double scale = target_max / static_cast<double>(std::max(1, cur_max));
-  if (cur_min * scale < 224.0) {
-    scale = std::min(1280.0 / static_cast<double>(std::max(1, cur_max)),
-                     224.0 / static_cast<double>(std::max(1, cur_min)));
-  }
-  int wh = std::max(64, static_cast<int>(std::lround(rh * scale)));
-  int ww = std::max(64, static_cast<int>(std::lround(rw * scale)));
-  wh = (wh + 1) & ~1;
-  ww = (ww + 1) & ~1;
-  return {wh, ww};
-}
-
-// Crop rectangular ROI from [F, orig_h, orig_w, C] float32 host buffer.
-std::vector<float> cropFramesRoi(
-    const float* src,
-    int F,
-    int orig_h,
-    int orig_w,
-    int C,
-    const RoiBox& box) {
-  const int rw = box.w();
-  const int rh = box.h();
-  std::vector<float> dst(static_cast<size_t>(F) * rh * rw * C);
-  const size_t src_row_elems = static_cast<size_t>(orig_w) * C;
-  const size_t dst_row_elems = static_cast<size_t>(rw) * C;
-  const size_t src_frame_elems = static_cast<size_t>(orig_h) * src_row_elems;
-  const size_t dst_frame_elems = static_cast<size_t>(rh) * dst_row_elems;
-  for (int f = 0; f < F; ++f) {
-    const float* sf = src + static_cast<size_t>(f) * src_frame_elems;
-    float* df = dst.data() + static_cast<size_t>(f) * dst_frame_elems;
-    for (int y = 0; y < rh; ++y) {
-      std::memcpy(
-          df + static_cast<size_t>(y) * dst_row_elems,
-          sf + static_cast<size_t>(box.y0 + y) * src_row_elems + static_cast<size_t>(box.x0) * C,
-          dst_row_elems * sizeof(float));
-    }
-  }
-  return dst;
-}
-
-// Memory-safe batched crop + Metal bilinear resize directly into compact [F, dst_h, dst_w, C] buffer
-// (avoids allocating whole-chunk native-resolution ROI copies at 4K/8K!).
-std::vector<float> cropAndResizeRoiBatched(
-    const float* src,
-    int F,
-    int orig_h,
-    int orig_w,
-    int C,
-    const RoiBox& box,
-    int dst_h,
-    int dst_w) {
-  const int rw = box.w();
-  const int rh = box.h();
-  const int batch_f = (static_cast<int64_t>(rh) * rw > 2000000LL) ? 2 : 8;
-  std::vector<float> out(static_cast<size_t>(F) * dst_h * dst_w * C);
-  const size_t src_frame_elems = static_cast<size_t>(orig_h) * orig_w * C;
-  const size_t dst_frame_elems = static_cast<size_t>(dst_h) * dst_w * C;
-  for (int f0 = 0; f0 < F; f0 += batch_f) {
-    const int bf = std::min(F - f0, batch_f);
-    std::vector<float> sub = cropFramesRoi(
-        src + static_cast<size_t>(f0) * src_frame_elems, bf, orig_h, orig_w, C, box);
-    if (rh == dst_h && rw == dst_w) {
-      std::memcpy(
-          out.data() + static_cast<size_t>(f0) * dst_frame_elems,
-          sub.data(),
-          static_cast<size_t>(bf) * dst_frame_elems * sizeof(float));
-    } else {
-      mx::array in_arr(sub.data(), {bf, rh, rw, C}, mx::float32);
-      mx::array out_arr = bilinearResizeFramesMetal(in_arr, dst_h, dst_w);
-      mx::eval(out_arr);
-      std::memcpy(
-          out.data() + static_cast<size_t>(f0) * dst_frame_elems,
-          out_arr.data<float>(),
-          static_cast<size_t>(bf) * dst_frame_elems * sizeof(float));
-    }
-  }
-  mx::clear_cache();
-  return out;
-}
-
 // Encode exact 2x downscaled reference latent directly from the reflect-padded spatial canvas (pad_h % 64 == 0, pad_w % 64 == 0)
 // in memory-safe mini-batches BEFORE full-res vae_in is allocated -> 0.000 px RoPE/content alignment + minimal 8K peak VRAM!
 std::pair<mx::array, bool> encodeRefLatent2xAligned(
@@ -439,7 +189,8 @@ std::pair<mx::array, bool> encodeRefLatent2xAligned(
     int w,
     const SpatialPadInfo& sp64,
     mx::Dtype enc_dtype,
-    VaePrecision vae_prec) {
+    VaePrecision vae_prec,
+    int64_t max_untiled_volume = 0) {
   const int ref_pad_h = sp64.pad_h / 2;
   const int ref_pad_w = sp64.pad_w / 2;
   const int mb = (static_cast<int64_t>(sp64.pad_h) * sp64.pad_w > 3000000LL) ? 4 : 16;
@@ -461,7 +212,7 @@ std::pair<mx::array, bool> encodeRefLatent2xAligned(
   mx::array ref_vae_in = (ref_batches.size() == 1) ? ref_batches[0] : mx::concatenate(ref_batches, 1);
   ref_batches.clear();
   mx::eval(ref_vae_in);
-  auto [z_ref, ref_tiled] = encoder.encode(ref_vae_in, vae_prec);
+  auto [z_ref, ref_tiled] = encoder.encode(ref_vae_in, vae_prec, max_untiled_volume);
   mx::eval(z_ref);
   ref_vae_in = mx::array(0.0f);
   mx::clear_cache();
@@ -546,12 +297,408 @@ void FxEngine::unloadAll() {
   loaded_embeddings_key_.clear();
   uncond_embeds_ = mx::array(0.0f);
   loaded_uncond_key_.clear();
+  source_embeds_ = mx::array(0.0f);
+  loaded_source_key_.clear();
   mx::clear_cache();
 }
 
 double FxEngine::currentVramGb() const {
   return static_cast<double>(mx::get_active_memory() + mx::get_cache_memory()) /
          (1024.0 * 1024.0 * 1024.0);
+}
+
+FxEngine::RegionJob FxEngine::planRegionJob(
+    const FxRunRequest& req, const TransportHeader& hdr, int work_h, int work_w, bool invert, float sigma_start, const EmitFn& emit,
+    const CancelFn& is_cancelled) const {
+  RegionJob job;
+  job.active = true;
+  job.invert = invert;
+  job.sigma_start = sigma_start;
+  job.edit_source = !req.full_synth_in_mask && req.preserve_plate && !req.source_embeddings_path.empty();
+  const int h = static_cast<int>(hdr.height), w = static_cast<int>(hdr.width);
+  const double pad = canvasMaskPad(req.guide_expand_px);
+  double mask_area_frac = 0.0;
+  auto plan = [&](const MotionTrackResult& track, const RegionCanvasLimits& lim, bool* horizon_risk_out) {
+    CanvasRect b;
+    bool hrisk = false;
+    for (const auto& ch : req.chunks) {
+      if (is_cancelled && is_cancelled()) throw std::runtime_error("cancelled");
+      const SplitFrameChunk c = readLtxfChunkSplit(req.input_path, ch.start, ch.length, /*need_rgb=*/false, /*need_mask=*/true);
+      if (c.has_mask && !c.mask.empty()) {
+        accumulateCanvasMaskBounds(c.mask.data(), ch.length, ch.start, h, w, invert, pad, track, b, &hrisk);
+        // Track peak mask coverage across ALL chunks (handles clips whose Chunk 0 has an empty mask!)
+        uint64_t active_px = 0, total_px = 0;
+        const size_t fpx = static_cast<size_t>(h) * w;
+        for (int f = 0; f < ch.length; f += std::max(1, ch.length / 4)) {
+          const float* mp = c.mask.data() + static_cast<size_t>(f) * fpx;
+          for (int y = 0; y < h; y += 4) {
+            for (int x = 0; x < w; x += 4) {
+              const float raw = mp[static_cast<size_t>(y) * w + x];
+              const float v = std::isfinite(raw) ? raw : 0.0f;
+              if ((invert ? 1.0f - v : v) > 0.5f) ++active_px;
+              ++total_px;
+            }
+          }
+        }
+        if (total_px > 0) {
+          mask_area_frac = std::max(mask_area_frac, static_cast<double>(active_px) / static_cast<double>(total_px));
+        }
+      }
+    }
+    if (horizon_risk_out) *horizon_risk_out = hrisk;
+    return planRegionCanvas(b, h, w, pad, track.active ? track.max_magnify : 1.0, lim);
+  };
+  int longest = 1;
+  for (const auto& ch : req.chunks) longest = std::max(longest, ch.length);
+  RegionCanvasLimits lim;
+  lim.full_work_h = work_h;
+  lim.full_work_w = work_w;
+  const SpatialPadInfo sp = computeSpatialPad(work_h, work_w, 32);
+  if (static_cast<double>(sp.pad_h) * sp.pad_w <= 2200000.0 && std::max(sp.pad_h, sp.pad_w) <= 2048) {
+    lim.max_pixels = 2200000.0;  // stay on the single-canvas path
+    lim.max_side = 2048;
+  } else {
+    lim.max_pixels = 1.2 * sp.pad_h * sp.pad_w;
+  }
+  // Same unified-memory rule the chunk planner used (600M pixel-frames).
+  lim.max_pixels = std::min(lim.max_pixels, std::max(6.0e8 / longest, 1.0 * sp.pad_h * sp.pad_w));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  job.track = trackLtxfCamera(req.input_path, /*has_mask=*/true, invert, is_cancelled);
+  bool horizon_risk = false;
+  job.canvas = plan(job.track, lim, &horizon_risk);
+  if (job.track.active && job.canvas.valid()) {
+    // Full synthesis on an unzoomed mask with a healthy unmasked border (< 70% mask coverage) is anchored by the
+    // surrounding real pixels and avoids resampling; very large masks (>= 70%) keep smoothed camera lock!
+    if (req.full_synth_in_mask && !job.canvas.zoomed && mask_area_frac < 0.70) {
+      job.track.active = false;
+      job.canvas = plan(job.track, lim, nullptr);
+    } else {
+      // Switch to gliding canvas if projective horizon is approached OR if long pan/zoom shrinks canvas scale.
+      const MotionTrackResult glide = followSmoothedCamera(job.track);
+      bool glide_hrisk = false;
+      const RegionCanvas gc = plan(glide, lim, &glide_hrisk);
+      if (gc.valid() &&
+          ((horizon_risk && !glide_hrisk) ||
+           (req.full_synth_in_mask && !job.canvas.zoomed) ||
+           (job.canvas.scale() / job.track.max_magnify < 0.85 * gc.scale() / glide.max_magnify))) {
+        job.track = glide;
+        job.canvas = gc;
+      } else if (horizon_risk && !gc.valid()) {
+        job.track.active = false;
+        job.canvas = plan(job.track, lim, nullptr);
+      }
+    }
+  }
+  if (job.canvas.valid() && !req.chunks.empty()) {
+    const int first_lf = 1 + (computeTemporalPad(req.chunks[0].length) - 1) / 8;
+    job.rep_tokens = first_lf * (job.canvas.work_h / 32) * (job.canvas.work_w / 32);
+  }
+  std::ostringstream os;
+  os << "region canvas (" << fmt2(elapsedSec(t0)) << "s): camera=" << (job.track.active ? "locked, " : "frame, ") << job.track.reason;
+  if (job.canvas.valid()) {
+    os << " box=[" << std::lround(job.canvas.box.x0) << "," << std::lround(job.canvas.box.y0) << ".."
+       << std::lround(job.canvas.box.x1) << "," << std::lround(job.canvas.box.y1) << "] work=" << job.canvas.work_w << "x"
+       << job.canvas.work_h << " method=" << (job.edit_source ? "source-edit" : (req.full_synth_in_mask ? "synthesis" : "repaint"));
+  } else {
+    os << " (mask empty in the whole clip)";
+  }
+  safeEmit(emit, "info", os.str());
+  return job;
+}
+
+void FxEngine::runRegionChunk(
+    const FxRunRequest& req, RegionJob& job, size_t ci, SplitFrameChunk& data, FxChunkReport& rep, const EmitFn& emit,
+    const CancelFn& is_cancelled) {
+  const ChunkSpec& ch = req.chunks[ci];
+  const RegionCanvas& cv = job.canvas;
+  const int h = data.height, w = data.width, H = cv.work_h, W = cv.work_w;
+  const int lh = H / 32, lw = W / 32;
+  const int t_pad = computeTemporalPad(ch.length);
+  const int lf = 1 + (t_pad - 1) / 8;
+  const SpatialPadInfo sp = computeSpatialPad(std::max(H, 32), std::max(W, 32), 32);  // no-op: H and W are whole latent cells
+  auto checkCancel = [&]() {
+    if (is_cancelled && is_cancelled()) throw std::runtime_error("cancelled");
+  };
+  auto passThrough = [&]() {
+    writeLtxfFp16RgbAtomic(rep.output_path, ch.length, h, w, data.rgb.data());
+    job.prev_latent = job.prev_plate = mx::array(0.0f);
+    job.prev_start = -1;
+    rep.skipped_empty_mask = true;
+    rep.peak_vram_gb = currentVramGb();
+  };
+  if (!cv.valid() || !data.has_mask || data.mask.empty()) return passThrough();
+  rep.work_height = H;
+  rep.work_width = W;
+  mx::reset_peak_memory();
+  auto peakGb = [] { return static_cast<double>(mx::get_peak_memory()) / (1024.0 * 1024.0 * 1024.0); };
+
+  // 1. Editable latent cells
+  mx::array mask = mx::array(0.0f);
+  {
+    std::vector<float> m = framesToCanvas(data.mask.data(), ch.length, ch.start, 1, cv, job.track);
+    if (t_pad != ch.length) m = padTemporalMaskFreeze(m, ch.length, H, W, t_pad);
+    const int expand = static_cast<int>(std::lround(req.guide_expand_px * cv.scale()));
+    auto [m_lat, any] = prepareBinaryLatentMaskBatched(m, t_pad, H, W, sp, expand, job.invert);
+    if (!any) return passThrough();
+    mask = m_lat;
+  }
+  checkCancel();
+
+  // 2. Source plate on the canvas
+  const auto t_enc = std::chrono::steady_clock::now();
+  const mx::Dtype enc_dtype = (req.vae_precision == VaePrecision::ExactFp32) ? mx::float32 : mx::bfloat16;
+  bool tiled = false;
+  // Cap untiled VAE encode at 80M BF16 / 36M FP32 (proven < 55 GB peak on 4K/8K), scaled down further on smaller Macs.
+  const double bytes_per_pxf = (req.vae_precision == VaePrecision::ExactFp32) ? 1500.0 : 750.0;
+  const int64_t untiled_cap = (req.vae_precision == VaePrecision::ExactFp32) ? 36000000LL : 80000000LL;
+  const int64_t untiled = std::min<int64_t>(untiled_cap, static_cast<int64_t>(static_cast<double>(working_set_bytes_) / 3.0 / bytes_per_pxf));
+  auto encode = [&](const float* rgb, int frames) {
+    mx::array in = fusedRgbReflectPadMetal(mx::array(rgb, {frames, H, W, 3}, mx::float32), H, W, 0, 0, enc_dtype);
+    auto [z, t] = vae_encoder_.encode(in, req.vae_precision, untiled);
+    mx::eval(z);
+    tiled = tiled || t;
+    return z;
+  };
+  mx::array source = [&]() {
+    std::vector<float> rgb = framesToCanvas(data.rgb.data(), ch.length, ch.start, 3, cv, job.track);
+    if (t_pad != ch.length) rgb = padTemporalRgbFreeze(rgb, ch.length, H, W, t_pad);
+    return encode(rgb.data(), t_pad);
+  }();
+  // At 8K (> 9M px), release native host RGB/mask buffers during DiT & DiffVAE (~9 GB savings) and reload before Step 6!
+  const bool drop_host_8k = (static_cast<int64_t>(h) * w > 9000000LL);
+  if (drop_host_8k) {
+    data.rgb.clear();
+    data.rgb.shrink_to_fit();
+    data.mask.clear();
+    data.mask.shrink_to_fit();
+  }
+  checkCancel();
+
+  // 3. Continue the previous chunk in latent space. Only its last shared frame is re-encoded (the causal VAE needs a
+  // one-frame first group); every other shared group is copied, so tone never takes an extra decode/encode round trip.
+  mx::array start = source;
+  const int step = (job.prev_start >= 0) ? ch.start - job.prev_start : 0;
+  const int shared = (ch.overlap_with_prev >= 1) ? std::min(lf - 1, 1 + (ch.overlap_with_prev - 1) / 8) : 0;
+  const int g = step / 8;
+  const bool carry = job.prev_start >= 0 && step > 0 && step % 8 == 0 && shared >= 1 &&
+                     job.prev_latent.ndim() == 5 && g + shared <= job.prev_latent.shape(2);
+  mx::array editable = mask;  // before the shared groups are locked
+  int release = 0;            // shared groups drawn again with the new ones (guided edits)
+  auto groups = [&](const mx::array& z, int a, int b) {
+    return mx::slice(z, {0, 0, a, 0, 0}, {1, z.shape(1), b, lh, lw});
+  };
+  if (carry) {
+    mx::array z = mx::astype(encode(job.prev_shared_frame.data(), 1), source.dtype());
+    if (shared > 1) z = mx::concatenate({z, mx::astype(groups(job.prev_latent, g + 1, g + shared), source.dtype())}, 2);
+    mx::array kept = mx::where(mx::greater_equal(groups(mask, 0, shared), mx::array(0.5f)), z, groups(source, 0, shared));
+    editable = mask;
+    start = mx::slice_update(source, kept, {0, 0, 0, 0, 0}, {1, 128, shared, lh, lw});
+    mask = mx::slice_update(mask, mx::zeros({1, 1, shared, lh, lw}, mx::float32), {0, 0, 0, 0, 0}, {1, 1, shared, lh, lw});
+    mx::eval({start, mask});
+    rep.used_causal_continuation = true;
+  }
+  rep.encode_sec = elapsedSec(t_enc);
+  mx::clear_cache();
+  checkCancel();
+
+  // 4. Generate (use Chunk 0's rep_tokens for ALL chunks so short tail chunks never shift sigma0!)
+  const int tokens = lf * lh * lw;
+  const int sched_tokens = (job.rep_tokens > 0) ? job.rep_tokens : tokens;
+  const uint64_t seed = req.seed + (job.edit_source ? 0ULL : static_cast<uint64_t>(ci) * 131ULL);
+  const float guidance = (job.edit_source && !(req.guidance_scale >= 1.0f))
+      ? kSourceEditGuidance
+      : resolveGuidanceScale(req.guidance_scale, req.mode, req.full_synth_in_mask, job.sigma_start);
+  const bool uncond = !req.uncond_embeddings_path.empty() && guidance > 1.01f;
+  const std::vector<float> sigmas = job.edit_source ? computeSourceEditSigmas(req.edit_strength, req.quality)
+                                                    : computeFxSigmas(job.sigma_start, req.quality, sched_tokens, req.mode);
+  {
+    std::ostringstream os;
+    os << "chunk " << (ci + 1) << "/" << req.chunks.size() << " region: tokens=" << tokens << " sigma0=" << fmt2(sigmas.front())
+       << " steps=" << (sigmas.size() - 1) << " guidance=" << fmt2(guidance) << " carry=" << (carry ? shared : 0);
+    safeEmit(emit, "info", os.str());
+  }
+  auto on_step = [&](int s, int total) {
+    std::ostringstream os;
+    os << "chunk " << (ci + 1) << "/" << req.chunks.size() << " step " << s << "/" << total << " (VRAM " << fmt1(currentVramGb()) << " GB)";
+    safeEmit(emit, "progress", os.str());
+  };
+  const auto t_dit = std::chrono::steady_clock::now();
+  mx::array latent = mx::array(0.0f);
+  if (!(mx::max(mask).item<float>() > 0.5f)) {
+    latent = mx::astype(start, mx::bfloat16);  // the mask ended within the shared frames
+  } else if (job.edit_source) {
+    // Non-reversing continuation: seed new groups from the exact latest pose right before the join (have - 1),
+    // shifted to follow the scene on canvas (never ping-ponging backwards in time!).
+    mx::array earlier = mx::array(0.0f);
+    bool continues = false;
+    if (carry && shared < lf && job.prev_plate.ndim() == 5) {
+      const int have = job.prev_latent.shape(2);
+      const int from = have - 1;
+      const int join = ch.start + ch.overlap_with_prev - 1;
+      double dx = 0.0, dy = 0.0;
+      const bool can_use = (from >= 1) && sceneShiftOnCanvas(cv, job.track, job.prev_start + 8 * from - 7, join, dx, dy);
+      if (can_use) {
+        const mx::array was = mx::subtract(mx::astype(groups(job.prev_latent, from, from + 1), mx::float32),
+                                           mx::astype(groups(job.prev_plate, from, from + 1), mx::float32));
+        const int f0 = job.prev_start + 8 * from - 4;
+        std::vector<mx::array> parts;
+        for (int j = 0; j < lf - shared; ++j) {
+          const int f1 = std::min(ch.start + 8 * (shared + j) - 4, ch.start + ch.length - 1);
+          if (!sceneShiftOnCanvas(cv, job.track, f0, f1, dx, dy)) break;  // after the next cut the effect is composed anew
+          const int cx = static_cast<int>(std::lround(std::clamp(dx / 32.0, -1e4, 1e4)));
+          const int cy = static_cast<int>(std::lround(std::clamp(dy / 32.0, -1e4, 1e4)));
+          mx::array d = mx::zeros({1, 128, 1, lh, lw}, mx::float32);
+          if (std::abs(cx) < lw && std::abs(cy) < lh) {
+            const int x0 = std::max(0, -cx), x1 = std::min(lw, lw - cx), y0 = std::max(0, -cy), y1 = std::min(lh, lh - cy);
+            d = mx::slice_update(d, mx::slice(was, {0, 0, 0, y0, x0}, {1, 128, 1, y1, x1}), {0, 0, 0, y0 + cy, x0 + cx}, {1, 128, 1, y1 + cy, x1 + cx});
+          }
+          parts.push_back(d);
+        }
+        continues = !parts.empty();
+        if (continues) {
+          earlier = mx::concatenate(parts, 2);
+          mx::eval(earlier);
+        }
+      }
+    }
+    FxVideoDit::SourceEditInputs in;
+    in.source_latent = &source;
+    in.start_latent = &start;
+    in.binary_mask_5d = &mask;
+    in.earlier_edit = continues ? &earlier : nullptr;
+    in.shared_groups = carry ? shared : 0;
+    in.start_group = ch.start / 8;
+    in.earlier_at = shared;
+    in.release_mask = carry ? &editable : nullptr;
+    if (continues && static_cast<int>(sigmas.size()) - 1 > 3) {
+      release = std::clamp(shared - 2, 0, 2);
+      in.release = release;
+    }
+    in.text = &prompt_embeds_;
+    in.source_text = &source_embeds_;
+    in.sigmas = sigmas;
+    in.guidance_scale = guidance;
+    in.fps = req.fps;
+    in.seed = seed;
+    in.on_step = on_step;
+    in.is_cancelled = is_cancelled;
+    latent = dit_.editFromSource(in);
+    rep.used_multidiff = planMultiDiffusionTiles(lh, lw).size() > 1;
+  } else {
+    auto [z, md] = dit_.denoise(
+        start, mask, prompt_embeds_, sigmas, resolveAncestralEta(req.sampler, sigmas.front()), req.fps, seed, on_step,
+        is_cancelled, uncond ? &uncond_embeds_ : nullptr, guidance, nullptr);
+    latent = z;
+    rep.used_multidiff = md;
+  }
+  rep.dit_sec = elapsedSec(t_dit);
+  rep.peak_vram_gb = peakGb();
+  const mx::array plate = job.edit_source ? source : mx::array(0.0f);
+  source = start = mask = mx::array(0.0f);
+  mx::clear_cache();
+  checkCancel();
+
+  // 5. Decode with the previous chunk's latents in front, so the decoder sees the same history on both sides of the join.
+  // Safe first < g guard: if the 600M pixel-frame cap pushes first >= g (e.g. 8K), decode `latent` directly (whose slot 0
+  // is the genuine 1-frame z[0] keyframe) instead of mis-decoding an 8-frame prev_latent[g] as slot 0!
+  const auto t_dec = std::chrono::steady_clock::now();
+  int first = 0;
+  if (carry) {
+    first = std::max(0, g - 2);
+    while (first < g && (1.0 + 8.0 * (g - first + lf - 1)) * static_cast<double>(H) * W > 6.0e8) ++first;
+  }
+  const bool use_hist = carry && (first < g);
+  const int drop = use_hist ? 8 * (g - first) : 0;
+  auto withHistory = [&](const mx::array& previous, const mx::array& z, int keep_shared) {
+    if (!use_hist) return z;
+    std::vector<mx::array> parts{mx::astype(groups(previous, first, g + keep_shared), z.dtype())};
+    if (keep_shared < lf) parts.push_back(groups(z, keep_shared, lf));
+    return mx::concatenate(parts, 2);
+  };
+  const int64_t noise_frame = use_hist ? (job.prev_start + 8LL * first) : ch.start;
+  // Pass up to 8 already-decoded history frames into editGate so its temporal Gaussian (d in [-8..+8]) has zero chunk-boundary clamping!
+  const int hist_gate = job.edit_source ? std::min(drop, 8) : 0;
+  DecodeResult dec = vae_decoder_.decodeToRgb(
+      withHistory(job.prev_latent, latent, shared - release), 0, 0, H, W, req.seed, req.vae_precision, 2, noise_frame);
+  mx::array rgb = mx::contiguous(mx::slice(dec.rgb_fhw3, {drop - hist_gate, 0, 0, 0}, {drop + ch.length, H, W, 3}));
+  mx::eval(rgb);
+  dec.rgb_fhw3 = mx::array(0.0f);
+
+  bool dec_tiled = dec.used_tiling;
+  EditGate gate;
+  if (job.edit_source) {
+    mx::clear_cache();
+    checkCancel();
+    const bool exact = dec.fp32_fallback_triggered;
+    // Untouched plate never changes during `release` -> always splice plate at `shared` for zero causal Conv3d seam!
+    DecodeResult ref = vae_decoder_.decodeToRgb(
+        withHistory(job.prev_plate, plate, shared), 0, 0, H, W, req.seed, exact ? VaePrecision::ExactFp32 : req.vae_precision, 2, noise_frame);
+    dec_tiled = dec_tiled || ref.used_tiling;
+    mx::array ref_rgb = mx::contiguous(mx::slice(ref.rgb_fhw3, {drop - hist_gate, 0, 0, 0}, {drop + ch.length, H, W, 3}));
+    mx::eval(ref_rgb);
+    ref.rgb_fhw3 = mx::array(0.0f);
+    if (ref.fp32_fallback_triggered && !exact) {  // compare like with like; release old `rgb` FIRST for 8K < 96 GB safety!
+      rgb = mx::array(0.0f);
+      mx::clear_cache();
+      DecodeResult again = vae_decoder_.decodeToRgb(
+          withHistory(job.prev_latent, latent, shared - release), 0, 0, H, W, req.seed, VaePrecision::ExactFp32, 2, noise_frame);
+      dec_tiled = dec_tiled || again.used_tiling;
+      rgb = mx::contiguous(mx::slice(again.rgb_fhw3, {drop - hist_gate, 0, 0, 0}, {drop + ch.length, H, W, 3}));
+      mx::eval(rgb);
+      again.rgb_fhw3 = mx::array(0.0f);
+      dec.fp32_fallback_triggered = true;
+    }
+    mx::clear_cache();
+    gate = editGate(rgb.data<float>(), ref_rgb.data<float>(), ch.length + hist_gate, cv, /*trim_leading=*/hist_gate);
+  }
+  rep.decode_sec = elapsedSec(t_dec);
+  rep.used_vae_tiling = tiled || dec_tiled;
+  rep.fp32_fallback = dec.fp32_fallback_triggered;
+  rep.peak_vram_gb = peakGb();
+  checkCancel();
+
+  const float* rgb_cur_ptr = rgb.data<float>() + static_cast<size_t>(hist_gate) * H * W * 3ULL;
+  job.prev_latent = job.prev_plate = mx::array(0.0f);
+  job.prev_start = -1;
+  if (ci + 1 < req.chunks.size()) {
+    const int next = req.chunks[ci + 1].start - ch.start;
+    if (next > 0 && next < ch.length) {
+      const float* p = rgb_cur_ptr + static_cast<size_t>(next) * H * W * 3ULL;
+      job.prev_shared_frame.assign(p, p + static_cast<size_t>(H) * W * 3ULL);
+      job.prev_latent = latent;
+      job.prev_plate = plate;
+      job.prev_start = ch.start;
+    }
+  }
+
+  // Reload host native RGB/mask if dropped for 8K memory safety
+  if (drop_host_8k) {
+    data = readLtxfChunkSplit(req.input_path, ch.start, ch.length, /*need_rgb=*/true, /*need_mask=*/true);
+  }
+
+  // 6. Composite. The matte is 1 everywhere the host's own feathered matte can reach, so the host never mixes in plate twice.
+  const size_t px = static_cast<size_t>(h) * w;
+  const int reach = std::max(0, req.guide_expand_px) + kHostMatteReachPx, soft = 6;
+  for (float& v : data.mask) {
+    const float m = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+    v = ((job.invert ? 1.0f - m : m) > 0.004f) ? 1.0f : 0.0f;
+  }
+  const int mb = (px > 3000000ULL) ? 2 : 8;
+  std::vector<float> tmp;
+  std::vector<double> prefix;
+  for (int f0 = 0; f0 < ch.length; f0 += mb) {
+    const int bf = std::min(ch.length - f0, mb);
+    float* m = data.mask.data() + static_cast<size_t>(f0) * px;
+    mx::array out = morphMaskSeparableMetal(mx::array(m, {bf, h, w}, mx::float32), reach + 2 * soft);
+    mx::eval(out);
+    std::memcpy(m, out.data<float>(), static_cast<size_t>(bf) * px * sizeof(float));
+    for (int f = 0; f < bf; ++f) boxFeatherMask2Pass(m + static_cast<size_t>(f) * px, h, w, soft, tmp, prefix);
+  }
+  canvasToFrames(data.rgb.data(), rgb_cur_ptr, data.mask.data(), ch.length, ch.start, cv, job.track,
+                 gate.open.empty() ? nullptr : &gate);
+  writeLtxfFp16RgbAtomic(rep.output_path, ch.length, h, w, data.rgb.data());
+  mx::clear_cache();
 }
 
 std::vector<FxChunkReport> FxEngine::runJob(
@@ -575,6 +722,13 @@ std::vector<FxChunkReport> FxEngine::runJob(
   if (emb_key != loaded_embeddings_key_ || prompt_embeds_.ndim() < 2) {
     prompt_embeds_ = loadFxPromptEmbeddings(req.embeddings_path);
     loaded_embeddings_key_ = emb_key;
+  }
+  if (!req.source_embeddings_path.empty() && req.mode == FxMode::MaskedRegion) {
+    const std::string skey = makeFileStatKey(req.source_embeddings_path);
+    if (skey != loaded_source_key_ || source_embeds_.ndim() < 2) {
+      source_embeds_ = loadFxPromptEmbeddings(req.source_embeddings_path);
+      loaded_source_key_ = skey;
+    }
   }
   const bool want_uncond = !req.uncond_embeddings_path.empty() && eff_guidance > 1.01f;
   if (want_uncond) {
@@ -626,46 +780,17 @@ std::vector<FxChunkReport> FxEngine::runJob(
       static_cast<double>(req.guide_expand_px) * static_cast<double>(work_w) / std::max(1.0, static_cast<double>(orig_w))));
   const bool effective_invert = (req.mode == FxMode::BackgroundReplace) ^ req.invert_guide_mask;
 
-  // Clip-wide ROI-focused 6-DOF affine camera tracker for MaskedRegion (zero motion swimming/drift!).
-  // Streams proxy luma frames in area-aware mini-batches and shares ONE anchor track across all chunks.
-  MotionTrackResult clip_motion{};
+  // MaskedRegion works on one canvas for the whole clip: camera-stabilized, reaching past the frame borders.
+  RegionJob region;
   if (req.mode == FxMode::MaskedRegion && !config_.disable_min_floor_for_test &&
-      orig_w >= 256 && orig_h >= 256 && hdr.frames >= 2 && hdr.channels == 4) {
-    const auto t_trk0 = std::chrono::steady_clock::now();
-    clip_motion = trackLtxfClipMotion6Dof(req.input_path, /*has_mask_ch=*/true, effective_invert);
-    std::ostringstream os;
-    os << "LTX-FX 6-DOF motion track (" << fmt2(elapsedSec(t_trk0)) << "s): " << clip_motion.reason;
-    safeEmit(emit, "info", os.str());
-  }
-
-  // Compute clip-wide union ROI once for multi-chunk MaskedRegion jobs so every chunk uses the EXACT
-  // same anchor-space ROI box, token-shifted sigma schedule, feather radius, and ROI-vs-Full-Frame path (zero seam drift!).
-  bool has_clip_union_roi = false;
-  AdaptiveRoiResult clip_union_roi{};
-  if (req.mode == FxMode::MaskedRegion && req.chunks.size() > 1 &&
-      !config_.disable_min_floor_for_test && orig_w >= 256 && orig_h >= 256 && hdr.channels == 4) {
-    int u_min_x = orig_w, u_min_y = orig_h, u_max_x = -1, u_max_y = -1;
-    for (const auto& ch : req.chunks) {
-      SplitFrameChunk mchunk = readLtxfChunkSplit(req.input_path, ch.start, ch.length, /*need_rgb=*/false, /*need_mask=*/true);
-      if (mchunk.has_mask && !mchunk.mask.empty()) {
-        accumulateMaskBounds(
-            mchunk.mask, ch.length, orig_h, orig_w, effective_invert,
-            u_min_x, u_max_x, u_min_y, u_max_y,
-            clip_motion.active ? &clip_motion : nullptr, ch.start);
-      }
-    }
-    clip_union_roi = buildAdaptiveRoiFromBounds(u_min_x, u_max_x, u_min_y, u_max_y, orig_h, orig_w, req.guide_expand_px);
-    has_clip_union_roi = true;
+      orig_w >= 256 && orig_h >= 256 && hdr.channels == 4) {
+    region = planRegionJob(req, hdr, work_h, work_w, effective_invert, sigma_start, emit, is_cancelled);
   }
 
   // Estimate representative first-chunk shifted sigma0 for causal continuation gating & start log
   const int first_lf = req.chunks.empty() ? 1 : (1 + (computeTemporalPad(req.chunks[0].length) - 1) / 8);
   int rep_tokens = first_lf * lh * lw;
-  if (has_clip_union_roi && clip_union_roi.use_roi_zoom && clip_union_roi.box.valid()) {
-    const auto [rwh, rww] = computeRoiWorkingResolution(clip_union_roi.box.h(), clip_union_roi.box.w(), orig_h, orig_w);
-    const SpatialPadInfo rsp = computeSpatialPad(rwh, rww, pad_mult);
-    rep_tokens = first_lf * (rsp.pad_h / 32) * (rsp.pad_w / 32);
-  }
+  if (region.canvas.valid()) rep_tokens = first_lf * (region.canvas.work_h / 32) * (region.canvas.work_w / 32);
   const std::vector<float> rep_sigmas = computeFxSigmas(sigma_start, req.quality, rep_tokens, req.mode);
   const float rep_s0 = rep_sigmas.front();
   const float rep_eta = resolveAncestralEta(req.sampler, rep_s0);
@@ -693,12 +818,21 @@ std::vector<FxChunkReport> FxEngine::runJob(
   std::vector<FxChunkReport> reports;
   reports.reserve(req.chunks.size());
 
-  // Retained last overlap frames of chunk k-1 at native orig_h x orig_w (3ch RGB) for seamless causal continuation
-  // across full-frame, moving ROI-Zoom, and empty-mask pass-through chunk boundaries!
+  // Zero-roundtrip latent carryover + pre-resize work_h x work_w frame state for the Full-Frame path
+  // (BackgroundReplace, GlobalV2V, FirstFrameI2V, TextToVideo, small MaskedRegion) + native fallback for step % 8 != 0!
+  mx::array ff_prev_latent{0.0f};
+  std::vector<float> ff_prev_shared_work;
+  int ff_prev_start = -1;
   std::vector<float> prev_overlap_full_rgb;
   int prev_overlap_frames = 0;
   const size_t orig_frame_rgb_elems = static_cast<size_t>(orig_h) * static_cast<size_t>(orig_w) * 3ULL;
+  const size_t work_frame_rgb_elems = static_cast<size_t>(work_h) * static_cast<size_t>(work_w) * 3ULL;
 
+  auto clearFfPrev = [&]() {
+    ff_prev_latent = mx::array(0.0f);
+    ff_prev_shared_work.clear();
+    ff_prev_start = -1;
+  };
   auto savePrevOverlapNative = [&](const float* native_rgb_chunk, int chunk_len, size_t ci_cur) {
     prev_overlap_full_rgb.clear();
     prev_overlap_frames = 0;
@@ -748,366 +882,17 @@ std::vector<FxChunkReport> FxEngine::runJob(
     const int t_pad = computeTemporalPad(ch.length);
     const int lf = 1 + (t_pad - 1) / 8;
 
-    // -----------------------------------------------------------------------
-    // Fast Path: Adaptive ROI-Context Zoom + Seamless Feathered Stitch for
-    // MaskedRegion when the active mask occupies < 55% of the frame!
-    // Gives 10x-16x higher latent density on small/medium subjects, eliminates
-    // full-frame sky-erasing collapse, keeps 100% of outer plate bit-exact,
-    // and runs ultra-fast (~11-14s even on 4K footage!).
-    // -----------------------------------------------------------------------
-    if (req.mode == FxMode::MaskedRegion && !config_.disable_min_floor_for_test &&
-        orig_w >= 256 && orig_h >= 256 && chunk_data.has_mask && !chunk_data.mask.empty()) {
-      const AdaptiveRoiResult chunk_roi = computeAdaptiveMaskRoi(
-          chunk_data.mask, ch.length, orig_h, orig_w, effective_invert, req.guide_expand_px,
-          clip_motion.active ? &clip_motion : nullptr, ch.start);
-      if (!chunk_roi.has_active) {
-        writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, chunk_data.rgb.data());
-        savePrevOverlapNative(chunk_data.rgb.data(), ch.length, ci);
-        rep.skipped_empty_mask = true;
-        rep.total_sec = elapsedSec(t_chunk0);
-        rep.peak_vram_gb = currentVramGb();
-        reports.push_back(rep);
-        safeEmit(emit, "chunk_done", std::to_string(ci) + " " + rep.output_path);
-        continue;
-      }
-      // Use clip-wide union ROI across multi-chunk clips so ROI box, tokens, sigma shift & feather stay 100% constant!
-      const AdaptiveRoiResult& roi_info = has_clip_union_roi ? clip_union_roi : chunk_roi;
-
-      if (roi_info.use_roi_zoom && roi_info.box.valid()) {
-        const RoiBox& roi = roi_info.box;
-        const auto [roi_wh, roi_ww] = computeRoiWorkingResolution(roi.h(), roi.w(), orig_h, orig_w);
-        const SpatialPadInfo roi_sp = computeSpatialPad(roi_wh, roi_ww, pad_mult);
-        const int roi_lh = roi_sp.pad_h / 32;
-        const int roi_lw = roi_sp.pad_w / 32;
-        rep.work_height = roi_wh;
-        rep.work_width = roi_ww;
-
-        const float roi_guidance = (want_ref2x && req.guidance_scale < 1.0f)
-            ? std::max(eff_guidance, 3.8f)
-            : eff_guidance;
-        {
-          std::ostringstream os;
-          os << "chunk " << (ci + 1) << "/" << req.chunks.size()
-             << " Adaptive ROI-Zoom: box=[" << roi.x0 << "," << roi.y0 << ".." << roi.x1 << "," << roi.y1
-             << "] (" << roi.w() << "x" << roi.h() << ") -> work=" << roi_ww << "x" << roi_wh
-             << " (lat " << roi_lw << "x" << roi_lh
-             << ", apg=" << fmt2(want_uncond ? roi_guidance : 1.0f)
-             << ", motion_lock=" << (clip_motion.active ? "6dof" : "off")
-             << ", ref2x=" << (want_ref2x ? "on" : "off") << ")";
-          safeEmit(emit, "info", os.str());
-        }
-
-        // If motion_lock is inactive, crop compact ROI mask and immediately free full-frame mask.
-        // If motion_lock is active, keep chunk_data.mask until stitchStabilizedRoiInverseMatchMove!
-        std::vector<float> roi_mask_orig;
-        if (!clip_motion.active) {
-          roi_mask_orig = cropFramesRoi(chunk_data.mask.data(), ch.length, orig_h, orig_w, 1, roi);
-          chunk_data.mask.clear();
-          chunk_data.mask.shrink_to_fit();
-        }
-
-        // 1. Prepare ROI latent mask:
-        //    - Guided Edit (!full_synth_in_mask): ALL 1s (global-context SDEdit + APG + optional ref2x inside zoomed ROI)
-        //      so flames, glow, and billowing smoke can naturally expand into the surrounding context without t=0 suppression!
-        //    - Full Synthesis (full_synth_in_mask): per-token binary mask inside zoomed ROI + APG; if eroded/soft
-        //      mask becomes empty, short-circuit cleanly to lossless pass-through (never unmasked sigma=1.0!).
-        mx::array bin_mask_5d = mx::ones({1, 1, lf, roi_lh, roi_lw}, mx::float32);
-        if (req.full_synth_in_mask) {
-          std::vector<float> rm_work = clip_motion.active
-              ? cropAndStabilizeMaskBatched(
-                    chunk_data.mask.data(), ch.length, ch.start, orig_h, orig_w,
-                    roi.x0, roi.y0, roi.w(), roi.h(), roi_wh, roi_ww, clip_motion)
-              : resizeFramesBilinear(
-                    roi_mask_orig.data(), ch.length, roi.h(), roi.w(), 1, roi_wh, roi_ww);
-          std::vector<float> rm_tpad = padTemporalMaskFreeze(rm_work, ch.length, roi_wh, roi_ww, t_pad);
-          rm_work.clear();
-          rm_work.shrink_to_fit();
-          const int roi_exp = static_cast<int>(std::lround(
-              static_cast<double>(req.guide_expand_px) * static_cast<double>(roi_ww) / std::max(1.0, static_cast<double>(roi.w()))));
-          auto [m_lat, any_m] = prepareBinaryLatentMaskBatched(
-              rm_tpad, t_pad, roi_wh, roi_ww, roi_sp, roi_exp, effective_invert);
-          if (!any_m) {
-            writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, chunk_data.rgb.data());
-            savePrevOverlapNative(chunk_data.rgb.data(), ch.length, ci);
-            rep.skipped_empty_mask = true;
-            rep.total_sec = elapsedSec(t_chunk0);
-            rep.peak_vram_gb = currentVramGb();
-            reports.push_back(rep);
-            safeEmit(emit, "chunk_done", std::to_string(ci) + " " + rep.output_path);
-            continue;
-          }
-          bin_mask_5d = std::move(m_lat);
-        }
-
-        // 2. Streaming batched crop+resize (or 6-DOF anchor-stabilized crop+resize) directly into compact roi_rgb_work!
-        const auto t_enc0 = std::chrono::steady_clock::now();
-        std::vector<float> roi_rgb_work = clip_motion.active
-            ? cropAndStabilizeRoiBatched(
-                  chunk_data.rgb.data(), ch.length, ch.start, orig_h, orig_w,
-                  roi.x0, roi.y0, roi.w(), roi.h(), roi_wh, roi_ww, clip_motion)
-            : cropAndResizeRoiBatched(
-                  chunk_data.rgb.data(), ch.length, orig_h, orig_w, 3, roi, roi_wh, roi_ww);
-        std::vector<float> roi_rgb_tpad = (t_pad == ch.length)
-            ? std::move(roi_rgb_work)
-            : padTemporalRgbFreeze(roi_rgb_work, ch.length, roi_wh, roi_ww, t_pad);
-        roi_rgb_work.clear();
-        roi_rgb_work.shrink_to_fit();
-
-        // Encode 2x downscaled reference latent FIRST (exact 2:1 pad_mult=64 alignment, zero VRAM overlap with vae_in!)
-        mx::array ref_latent_5d{0.0f};
-        bool has_ref_latent = false;
-        bool ref_tiled = false;
-        if (want_ref2x && roi_sp.pad_h >= 128 && roi_sp.pad_w >= 128) {
-          auto [z_ref, rt] = encodeRefLatent2xAligned(
-              vae_encoder_, roi_rgb_tpad, t_pad, roi_wh, roi_ww, roi_sp, enc_dtype, req.vae_precision);
-          ref_latent_5d = std::move(z_ref);
-          ref_tiled = rt;
-          has_ref_latent = true;
-        }
-
-        mx::array vae_in = [&]() {
-          mx::array arr(roi_rgb_tpad.data(), {t_pad, roi_wh, roi_ww, 3}, mx::float32);
-          mx::array padded = fusedRgbReflectPadMetal(arr, roi_sp.pad_h, roi_sp.pad_w, roi_sp.top, roi_sp.left, enc_dtype);
-          mx::eval(padded);
-          return padded;
-        }();
-        roi_rgb_tpad.clear();
-        roi_rgb_tpad.shrink_to_fit();
-
-        auto [clean_latent, enc_tiled_main] = vae_encoder_.encode(vae_in, req.vae_precision);
-        bool enc_tiled = enc_tiled_main || ref_tiled;
-        mx::eval(clean_latent);
-
-        // 3. Causal continuation directly from native prev_overlap_full_rgb (in stabilized coords if motion_lock active!)
-        // Only lock completely covered causal latent groups (1 + 8*(k-1) <= ov_f) so non-overlap frames are NEVER frozen!
-        if (want_causal_cont && ci > 0 && !prev_overlap_full_rgb.empty() && prev_overlap_frames > 0) {
-          const int ov_f = prev_overlap_frames;
-          const int ov_lf = std::min(lf - 1, 1 + (ov_f - 1) / 8);
-          if (ov_lf > 0) {
-            const int ov_exact_f = 1 + (ov_lf - 1) * 8;
-            std::vector<float> ov_roi_work = clip_motion.active
-                ? cropAndStabilizeRoiBatched(
-                      prev_overlap_full_rgb.data(), ov_exact_f, ch.start, orig_h, orig_w,
-                      roi.x0, roi.y0, roi.w(), roi.h(), roi_wh, roi_ww, clip_motion)
-                : cropAndResizeRoiBatched(
-                      prev_overlap_full_rgb.data(), ov_exact_f, orig_h, orig_w, 3, roi, roi_wh, roi_ww);
-            mx::array ov_arr(ov_roi_work.data(), {ov_exact_f, roi_wh, roi_ww, 3}, mx::float32);
-            mx::array ov_vae_in = fusedRgbReflectPadMetal(ov_arr, roi_sp.pad_h, roi_sp.pad_w, roi_sp.top, roi_sp.left, enc_dtype);
-            ov_roi_work.clear();
-            ov_roi_work.shrink_to_fit();
-            auto [z_prev_ov, ov_tiled] = vae_encoder_.encode(ov_vae_in, req.vae_precision);
-            enc_tiled = enc_tiled || ov_tiled;
-            mx::array z_ov_sub = mx::slice(z_prev_ov, {0, 0, 0, 0, 0}, {1, 128, ov_lf, roi_lh, roi_lw});
-            clean_latent = mx::slice_update(clean_latent, z_ov_sub, {0, 0, 0, 0, 0}, {1, 128, ov_lf, roi_lh, roi_lw});
-            mx::array lock_zero = mx::zeros({1, 1, ov_lf, roi_lh, roi_lw}, mx::float32);
-            bin_mask_5d = mx::slice_update(bin_mask_5d, lock_zero, {0, 0, 0, 0, 0}, {1, 1, ov_lf, roi_lh, roi_lw});
-            mx::eval({clean_latent, bin_mask_5d});
-            rep.used_causal_continuation = true;
-          }
-        }
-        rep.encode_sec = elapsedSec(t_enc0);
-        mx::clear_cache();
-
-        // 4. Native Single-Stream LTX-2.5 DiT + Fused Metal APG + Optional 2x Reference Latent inside zoomed ROI
-        const int roi_tokens = lf * roi_lh * roi_lw;
-        const std::vector<float> roi_sigmas = computeFxSigmas(sigma_start, req.quality, roi_tokens, req.mode);
-        const float roi_eta = resolveAncestralEta(req.sampler, roi_sigmas.front());
-        {
-          std::ostringstream os;
-          os << "chunk " << (ci + 1) << "/" << req.chunks.size()
-             << " ROI schedule: tokens=" << roi_tokens << " sigma0=" << fmt2(roi_sigmas.front())
-             << " steps=" << (roi_sigmas.size() - 1) << " apg=" << fmt2(want_uncond ? roi_guidance : 1.0f);
-          safeEmit(emit, "info", os.str());
-        }
-        const auto t_dit0 = std::chrono::steady_clock::now();
-        const uint64_t chunk_seed = req.seed + static_cast<uint64_t>(ci) * 131ULL;
-        auto [out_latent, used_md] = dit_.denoise(
-            clean_latent,
-            bin_mask_5d,
-            prompt_embeds_,
-            roi_sigmas,
-            roi_eta,
-            req.fps,
-            chunk_seed,
-            [&](int step, int total_steps) {
-              std::ostringstream os;
-              os << "chunk " << (ci + 1) << "/" << req.chunks.size()
-                 << " step " << step << "/" << total_steps
-                 << " (VRAM " << fmt1(currentVramGb()) << " GB)";
-              safeEmit(emit, "progress", os.str());
-            },
-            is_cancelled,
-            want_uncond ? &uncond_embeds_ : nullptr,
-            roi_guidance,
-            has_ref_latent ? &ref_latent_5d : nullptr);
-        rep.dit_sec = elapsedSec(t_dit0);
-        rep.used_multidiff = used_md;
-        rep.peak_vram_gb = std::max(rep.peak_vram_gb, currentVramGb());
-        clean_latent = mx::array(0.0f);
-        bin_mask_5d = mx::array(0.0f);
-        ref_latent_5d = mx::array(0.0f);
-        mx::clear_cache();
-
-        if (is_cancelled && is_cancelled()) {
-          throw std::runtime_error("cancelled");
-        }
-
-        // 5. DiffVAE Decode zoomed ROI at (roi_wh, roi_ww)
-        const auto t_dec0 = std::chrono::steady_clock::now();
-        DecodeResult dec = vae_decoder_.decodeToRgb(
-            out_latent, roi_sp.top, roi_sp.left, roi_wh, roi_ww, chunk_seed, req.vae_precision);
-        out_latent = mx::array(0.0f);
-        rep.decode_sec = elapsedSec(t_dec0);
-        rep.used_vae_tiling = enc_tiled || dec.used_tiling;
-        rep.fp32_fallback = dec.fp32_fallback_triggered;
-        rep.peak_vram_gb = std::max(rep.peak_vram_gb, currentVramGb());
-
-        mx::array rgb_roi_arr = (dec.rgb_fhw3.shape(0) > ch.length)
-            ? mx::slice(dec.rgb_fhw3, {0, 0, 0, 0}, {ch.length, roi_wh, roi_ww, 3})
-            : dec.rgb_fhw3;
-        mx::eval(rgb_roi_arr);
-
-        // 6. Seamless Streaming Feathered Stitch into untouched chunk_data.rgb!
-        //    - When 6-DOF motion lock is active, single-pass inverse match-move warps the stabilized generated ROI
-        //      directly back onto the moving camera frame with sub-pixel accuracy!
-        //    - Otherwise, uses fast batched bilinear resize + feathered cosine stitch.
-        const int rw = roi.w();
-        const int rh = roi.h();
-        const size_t roi_px = static_cast<size_t>(rh) * static_cast<size_t>(rw);
-        const int stitch_expand = req.guide_expand_px;
-        const int feather_r = std::clamp(std::min(roi_info.raw_bw, roi_info.raw_bh) / 4, 4, 24);
-        const float* roi_work_ptr = rgb_roi_arr.data<float>();
-
-        if (clip_motion.active) {
-          stitchStabilizedRoiInverseMatchMove(
-              chunk_data.rgb.data(),
-              roi_work_ptr,
-              chunk_data.mask.data(),
-              ch.length,
-              ch.start,
-              orig_h,
-              orig_w,
-              roi.x0,
-              roi.y0,
-              rw,
-              rh,
-              roi_wh,
-              roi_ww,
-              effective_invert,
-              stitch_expand,
-              feather_r,
-              clip_motion);
-          chunk_data.mask.clear();
-          chunk_data.mask.shrink_to_fit();
-        } else {
-          const int border_fade = std::clamp(std::min(rw, rh) / 16, 12, 28);
-
-          for (size_t i = 0; i < roi_mask_orig.size(); ++i) {
-            float v = roi_mask_orig[i];
-            if (!std::isfinite(v)) v = 0.0f;
-            v = std::clamp(v, 0.0f, 1.0f);
-            if (effective_invert) v = 1.0f - v;
-            roi_mask_orig[i] = v;
-          }
-          if (stitch_expand != 0) {
-            const int mb = (roi_px > 3000000ULL) ? 2 : 8;
-            for (int f0 = 0; f0 < ch.length; f0 += mb) {
-              const int bf = std::min(ch.length - f0, mb);
-              mx::array m_arr(roi_mask_orig.data() + static_cast<size_t>(f0) * roi_px, {bf, rh, rw}, mx::float32);
-              mx::array m_out = morphMaskSeparableMetal(m_arr, stitch_expand);
-              mx::eval(m_out);
-              std::memcpy(
-                  roi_mask_orig.data() + static_cast<size_t>(f0) * roi_px,
-                  m_out.data<float>(),
-                  static_cast<size_t>(bf) * roi_px * sizeof(float));
-            }
-            mx::clear_cache();
-          }
-
-          std::vector<float> fade_x(static_cast<size_t>(rw), 1.0f);
-          std::vector<float> fade_y(static_cast<size_t>(rh), 1.0f);
-          constexpr double kPi = 3.14159265358979323846;
-          for (int x = 0; x < rw; ++x) {
-            float wx = 1.0f;
-            if (roi.x0 > 0 && x < border_fade) {
-              wx = std::min(wx, static_cast<float>(0.5 * (1.0 - std::cos(kPi * (x + 0.5) / border_fade))));
-            }
-            if (roi.x1 < orig_w && (rw - 1 - x) < border_fade) {
-              wx = std::min(wx, static_cast<float>(0.5 * (1.0 - std::cos(kPi * ((rw - 1 - x) + 0.5) / border_fade))));
-            }
-            fade_x[static_cast<size_t>(x)] = wx;
-          }
-          for (int y = 0; y < rh; ++y) {
-            float wy = 1.0f;
-            if (roi.y0 > 0 && y < border_fade) {
-              wy = std::min(wy, static_cast<float>(0.5 * (1.0 - std::cos(kPi * (y + 0.5) / border_fade))));
-            }
-            if (roi.y1 < orig_h && (rh - 1 - y) < border_fade) {
-              wy = std::min(wy, static_cast<float>(0.5 * (1.0 - std::cos(kPi * ((rh - 1 - y) + 0.5) / border_fade))));
-            }
-            fade_y[static_cast<size_t>(y)] = wy;
-          }
-
-          std::vector<float> feather_tmp;
-          std::vector<double> feather_prefix;
-          const size_t roi_work_frame_elems = static_cast<size_t>(roi_wh) * static_cast<size_t>(roi_ww) * 3ULL;
-          const size_t roi_frame_rgb_elems = roi_px * 3ULL;
-          const int sb = (roi_px > 2000000ULL) ? 2 : 4;
-
-          for (int f0 = 0; f0 < ch.length; f0 += sb) {
-            const int bf = std::min(ch.length - f0, sb);
-            std::vector<float> gen_batch = resizeFramesBilinear(
-                roi_work_ptr + static_cast<size_t>(f0) * roi_work_frame_elems,
-                bf, roi_wh, roi_ww, 3, rh, rw);
-            for (int k = 0; k < bf; ++k) {
-              const int f = f0 + k;
-              float* m_frame = roi_mask_orig.data() + static_cast<size_t>(f) * roi_px;
-              boxFeatherMask2Pass(m_frame, rh, rw, feather_r, feather_tmp, feather_prefix);
-              float* full_f = chunk_data.rgb.data() + static_cast<size_t>(f) * orig_frame_rgb_elems;
-              const float* gen_f = gen_batch.data() + static_cast<size_t>(k) * roi_frame_rgb_elems;
-              for (int y = 0; y < rh; ++y) {
-                const float wy = fade_y[static_cast<size_t>(y)];
-                float* dst_row = full_f + (static_cast<size_t>(roi.y0 + y) * orig_w + roi.x0) * 3ULL;
-                const float* gen_row = gen_f + static_cast<size_t>(y) * rw * 3ULL;
-                const float* m_row = m_frame + static_cast<size_t>(y) * rw;
-                for (int x = 0; x < rw; ++x) {
-                  const float a = std::clamp(m_row[x] * wy * fade_x[static_cast<size_t>(x)], 0.0f, 1.0f);
-                  if (a <= 0.0f) continue;
-                  const float ia = 1.0f - a;
-                  const size_t o = static_cast<size_t>(x) * 3ULL;
-                  const float gr = std::isfinite(gen_row[o + 0]) ? gen_row[o + 0] : dst_row[o + 0];
-                  const float gg = std::isfinite(gen_row[o + 1]) ? gen_row[o + 1] : dst_row[o + 1];
-                  const float gb = std::isfinite(gen_row[o + 2]) ? gen_row[o + 2] : dst_row[o + 2];
-                  dst_row[o + 0] = ia * dst_row[o + 0] + a * gr;
-                  dst_row[o + 1] = ia * dst_row[o + 1] + a * gg;
-                  dst_row[o + 2] = ia * dst_row[o + 2] + a * gb;
-                }
-              }
-            }
-          }
-        }
-        rgb_roi_arr = mx::array(0.0f);
-        dec.rgb_fhw3 = mx::array(0.0f);
-
-        savePrevOverlapNative(chunk_data.rgb.data(), ch.length, ci);
-        writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, chunk_data.rgb.data());
-        chunk_data.rgb.clear();
-        chunk_data.rgb.shrink_to_fit();
-        mx::clear_cache();
-
-        rep.total_sec = elapsedSec(t_chunk0);
-        reports.push_back(rep);
-        {
-          std::ostringstream os;
-          os << "chunk " << (ci + 1) << "/" << req.chunks.size()
-             << " ROI-Zoom done in " << fmt2(rep.total_sec) << "s"
-             << " (enc " << fmt2(rep.encode_sec) << "s, dit " << fmt2(rep.dit_sec)
-             << "s, dec " << fmt2(rep.decode_sec) << "s, peak " << fmt1(rep.peak_vram_gb) << " GB)";
-          safeEmit(emit, "info", os.str());
-        }
-        safeEmit(emit, "chunk_done", std::to_string(ci) + " " + rep.output_path);
-        continue;
-      }
+    if (region.active) {
+      runRegionChunk(req, region, ci, chunk_data, rep, emit, is_cancelled);
+      rep.total_sec = elapsedSec(t_chunk0);
+      reports.push_back(rep);
+      std::ostringstream os;
+      os << "chunk " << (ci + 1) << "/" << req.chunks.size() << (rep.skipped_empty_mask ? " skipped (empty mask)" : " done")
+         << " in " << fmt2(rep.total_sec) << "s (enc " << fmt2(rep.encode_sec) << "s, dit " << fmt2(rep.dit_sec)
+         << "s, dec " << fmt2(rep.decode_sec) << "s, peak " << fmt1(rep.peak_vram_gb) << " GB)";
+      safeEmit(emit, "info", os.str());
+      safeEmit(emit, "chunk_done", std::to_string(ci) + " " + rep.output_path);
+      continue;
     }
 
     // 1. Prepare binary latent mask (1, 1, lf, lh, lw) in {0, 1}
@@ -1134,6 +919,8 @@ std::vector<FxChunkReport> FxEngine::runJob(
 
       if (!any_active) {
         // Per-chunk all-zero generation mask short-circuit: 0 ms, 100% lossless pass-through!
+        // Reset ff_prev_latent so stale latents are NEVER carried across an empty middle chunk!
+        clearFfPrev();
         writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, chunk_data.rgb.data());
         savePrevOverlapNative(chunk_data.rgb.data(), ch.length, ci);
         rep.skipped_empty_mask = true;
@@ -1148,6 +935,10 @@ std::vector<FxChunkReport> FxEngine::runJob(
 
     // 2. Encode source latent (mode-aware fast paths!)
     const auto t_enc0 = std::chrono::steady_clock::now();
+    const double ff_bytes_per_pxf = (req.vae_precision == VaePrecision::ExactFp32) ? 1500.0 : 750.0;
+    const int64_t ff_untiled_cap = (req.vae_precision == VaePrecision::ExactFp32) ? 36000000LL : 80000000LL;
+    const int64_t ff_untiled = std::min<int64_t>(
+        ff_untiled_cap, static_cast<int64_t>(static_cast<double>(working_set_bytes_) / 3.0 / ff_bytes_per_pxf));
     mx::array clean_latent = mx::zeros({1, 128, lf, lh, lw}, mx::bfloat16);
     mx::array full_ref_latent{0.0f};
     bool has_full_ref_latent = false;
@@ -1160,7 +951,7 @@ std::vector<FxChunkReport> FxEngine::runJob(
       std::vector<float> f0_work = resizeFramesBilinear(chunk_data.rgb.data(), 1, orig_h, orig_w, 3, work_h, work_w);
       mx::array f0_arr(f0_work.data(), {1, work_h, work_w, 3}, mx::float32);
       mx::array f0_pad = fusedRgbReflectPadMetal(f0_arr, sp.pad_h, sp.pad_w, sp.top, sp.left, enc_dtype);
-      auto [z0, tiled0] = vae_encoder_.encode(f0_pad, req.vae_precision);
+      auto [z0, tiled0] = vae_encoder_.encode(f0_pad, req.vae_precision, ff_untiled);
       enc_tiled = tiled0;
       clean_latent = mx::slice_update(clean_latent, z0, {0, 0, 0, 0, 0}, {1, 128, 1, lh, lw});
       // Lock frame 0 (latent index 0)
@@ -1191,7 +982,7 @@ std::vector<FxChunkReport> FxEngine::runJob(
       bool ref_tiled = false;
       if (want_ref2x && sp.pad_h >= 128 && sp.pad_w >= 128) {
         auto [z_ref, rt] = encodeRefLatent2xAligned(
-            vae_encoder_, rgb_tpad, t_pad, work_h, work_w, sp, enc_dtype, req.vae_precision);
+            vae_encoder_, rgb_tpad, t_pad, work_h, work_w, sp, enc_dtype, req.vae_precision, ff_untiled);
         full_ref_latent = std::move(z_ref);
         ref_tiled = rt;
         has_full_ref_latent = true;
@@ -1206,7 +997,7 @@ std::vector<FxChunkReport> FxEngine::runJob(
       rgb_tpad.clear();
       rgb_tpad.shrink_to_fit();
 
-      auto [z_src, tiled] = vae_encoder_.encode(vae_in, req.vae_precision);
+      auto [z_src, tiled] = vae_encoder_.encode(vae_in, req.vae_precision, ff_untiled);
       clean_latent = std::move(z_src);
       enc_tiled = tiled || ref_tiled;
       if (req.mode == FxMode::FirstFrameI2V && ci == 0) {
@@ -1218,9 +1009,39 @@ std::vector<FxChunkReport> FxEngine::runJob(
     chunk_data.rgb.clear();
     chunk_data.rgb.shrink_to_fit();
 
-    // 3. Causal 2-latent-frame (9-pixel-frame) continuation from chunk k-1 -> chunk k
-    // Only lock completely covered causal latent groups (1 + 8*(k-1) <= ov_f) so non-overlap frames are NEVER frozen!
-    if (want_causal_cont && ci > 0 && !prev_overlap_full_rgb.empty() && prev_overlap_frames > 0) {
+    // 3. Zero-roundtrip latent carryover from chunk k-1 -> chunk k (with native pixel fallback only if step % 8 != 0)
+    const int ff_step = (ff_prev_start >= 0) ? ch.start - ff_prev_start : 0;
+    const int ff_shared = (ch.overlap_with_prev >= 1) ? std::min(lf - 1, 1 + (ch.overlap_with_prev - 1) / 8) : 0;
+    const int ff_g = ff_step / 8;
+    const bool ff_carry = want_causal_cont && ci > 0 && ff_prev_start >= 0 && ff_step > 0 && ff_step % 8 == 0 &&
+                          ff_shared >= 1 && ff_prev_latent.ndim() == 5 &&
+                          ff_g + ff_shared <= ff_prev_latent.shape(2) &&
+                          ff_prev_shared_work.size() == work_frame_rgb_elems;
+    if (ff_carry) {
+      mx::array f0_arr(ff_prev_shared_work.data(), {1, work_h, work_w, 3}, mx::float32);
+      mx::array f0_vae_in = fusedRgbReflectPadMetal(f0_arr, sp.pad_h, sp.pad_w, sp.top, sp.left, enc_dtype);
+      auto [z0_prev, ov_tiled] = vae_encoder_.encode(f0_vae_in, req.vae_precision, ff_untiled);
+      enc_tiled = enc_tiled || ov_tiled;
+      mx::array z_ov_sub = mx::astype(z0_prev, clean_latent.dtype());
+      if (ff_shared > 1) {
+        mx::array z_rest = mx::astype(
+            mx::slice(ff_prev_latent, {0, 0, ff_g + 1, 0, 0}, {1, 128, ff_g + ff_shared, lh, lw}),
+            clean_latent.dtype());
+        z_ov_sub = mx::concatenate({z_ov_sub, z_rest}, 2);
+      }
+      if (need_mask) {
+        mx::array m_sub = mx::slice(bin_mask_5d, {0, 0, 0, 0, 0}, {1, 1, ff_shared, lh, lw});
+        mx::array c_sub = mx::slice(clean_latent, {0, 0, 0, 0, 0}, {1, 128, ff_shared, lh, lw});
+        mx::array merged = mx::where(mx::greater_equal(m_sub, mx::array(0.5f, mx::float32)), z_ov_sub, c_sub);
+        clean_latent = mx::slice_update(clean_latent, merged, {0, 0, 0, 0, 0}, {1, 128, ff_shared, lh, lw});
+      } else {
+        clean_latent = mx::slice_update(clean_latent, z_ov_sub, {0, 0, 0, 0, 0}, {1, 128, ff_shared, lh, lw});
+      }
+      mx::array lock_zero = mx::zeros({1, 1, ff_shared, lh, lw}, mx::float32);
+      bin_mask_5d = mx::slice_update(bin_mask_5d, lock_zero, {0, 0, 0, 0, 0}, {1, 1, ff_shared, lh, lw});
+      mx::eval({clean_latent, bin_mask_5d});
+      rep.used_causal_continuation = true;
+    } else if (want_causal_cont && ci > 0 && !prev_overlap_full_rgb.empty() && prev_overlap_frames > 0) {
       const int ov_f = prev_overlap_frames;
       const int ov_lf = std::min(lf - 1, 1 + (ov_f - 1) / 8);
       if (ov_lf > 0) {
@@ -1234,12 +1055,11 @@ std::vector<FxChunkReport> FxEngine::runJob(
         mx::array ov_vae_in = fusedRgbReflectPadMetal(ov_arr, sp.pad_h, sp.pad_w, sp.top, sp.left, enc_dtype);
         ov_work.clear();
         ov_work.shrink_to_fit();
-        auto [z_prev_ov, ov_tiled] = vae_encoder_.encode(ov_vae_in, req.vae_precision);
+        auto [z_prev_ov, ov_tiled] = vae_encoder_.encode(ov_vae_in, req.vae_precision, ff_untiled);
         enc_tiled = enc_tiled || ov_tiled;
         mx::array z_ov_sub = mx::slice(z_prev_ov, {0, 0, 0, 0, 0}, {1, 128, ov_lf, lh, lw});
 
         if (need_mask) {
-          // Masked / BG-Replace: keep unmasked source clean_latent AND lock generated region from chunk k-1!
           mx::array m_sub = mx::slice(bin_mask_5d, {0, 0, 0, 0, 0}, {1, 1, ov_lf, lh, lw});
           mx::array c_sub = mx::slice(clean_latent, {0, 0, 0, 0, 0}, {1, 128, ov_lf, lh, lw});
           mx::array merged = mx::where(mx::greater_equal(m_sub, mx::array(0.5f, mx::float32)), z_ov_sub, c_sub);
@@ -1247,7 +1067,6 @@ std::vector<FxChunkReport> FxEngine::runJob(
         } else {
           clean_latent = mx::slice_update(clean_latent, z_ov_sub, {0, 0, 0, 0, 0}, {1, 128, ov_lf, lh, lw});
         }
-        // Lock the first ov_lf latent frames so chunk k seamlessly inherits appearance + motion velocity!
         mx::array lock_zero = mx::zeros({1, 1, ov_lf, lh, lw}, mx::float32);
         bin_mask_5d = mx::slice_update(bin_mask_5d, lock_zero, {0, 0, 0, 0, 0}, {1, 1, ov_lf, lh, lw});
         mx::eval({clean_latent, bin_mask_5d});
@@ -1258,38 +1077,50 @@ std::vector<FxChunkReport> FxEngine::runJob(
     mx::clear_cache();
 
     // 4. Native Single-Stream Per-Token Binary Masked LTX-2.5 DiT Denoising + Fused Metal APG
+    // Use Chunk 0's rep_tokens across ALL chunks so short tail chunks never shift sigma0!
     const int chunk_tokens = lf * lh * lw;
-    const std::vector<float> chunk_sigmas = computeFxSigmas(sigma_start, req.quality, chunk_tokens, req.mode);
+    const std::vector<float> chunk_sigmas = computeFxSigmas(sigma_start, req.quality, rep_tokens, req.mode);
     const float chunk_eta = resolveAncestralEta(req.sampler, chunk_sigmas.front());
     {
       std::ostringstream os;
       os << "chunk " << (ci + 1) << "/" << req.chunks.size()
          << " Full-Frame schedule: tokens=" << chunk_tokens << " sigma0=" << fmt2(chunk_sigmas.front())
          << " steps=" << (chunk_sigmas.size() - 1) << " apg=" << fmt2(want_uncond ? eff_guidance : 1.0f)
-         << " ref2x=" << (has_full_ref_latent ? "on" : "off");
+         << " ref2x=" << (has_full_ref_latent ? "on" : "off")
+         << " carry=" << (ff_carry ? ff_shared : 0);
       safeEmit(emit, "info", os.str());
     }
     const auto t_dit0 = std::chrono::steady_clock::now();
     const uint64_t chunk_seed = req.seed + static_cast<uint64_t>(ci) * 131ULL;
-    auto [out_latent, used_md] = dit_.denoise(
-        clean_latent,
-        bin_mask_5d,
-        prompt_embeds_,
-        chunk_sigmas,
-        chunk_eta,
-        req.fps,
-        chunk_seed,
-        [&](int step, int total_steps) {
-          std::ostringstream os;
-          os << "chunk " << (ci + 1) << "/" << req.chunks.size()
-             << " step " << step << "/" << total_steps
-             << " (VRAM " << fmt1(currentVramGb()) << " GB)";
-          safeEmit(emit, "progress", os.str());
-        },
-        is_cancelled,
-        want_uncond ? &uncond_embeds_ : nullptr,
-        eff_guidance,
-        has_full_ref_latent ? &full_ref_latent : nullptr);
+    mx::array out_latent = mx::array(0.0f);
+    bool used_md = false;
+    mx::array mask_any = mx::max(bin_mask_5d);
+    mx::eval(mask_any);
+    if (!(mask_any.item<float>() > 0.5f)) {
+      out_latent = mx::astype(clean_latent, mx::bfloat16);  // mask ended within shared overlap
+    } else {
+      auto [z_out, md] = dit_.denoise(
+          clean_latent,
+          bin_mask_5d,
+          prompt_embeds_,
+          chunk_sigmas,
+          chunk_eta,
+          req.fps,
+          chunk_seed,
+          [&](int step, int total_steps) {
+            std::ostringstream os;
+            os << "chunk " << (ci + 1) << "/" << req.chunks.size()
+               << " step " << step << "/" << total_steps
+               << " (VRAM " << fmt1(currentVramGb()) << " GB)";
+            safeEmit(emit, "progress", os.str());
+          },
+          is_cancelled,
+          want_uncond ? &uncond_embeds_ : nullptr,
+          eff_guidance,
+          has_full_ref_latent ? &full_ref_latent : nullptr);
+      out_latent = std::move(z_out);
+      used_md = md;
+    }
     rep.dit_sec = elapsedSec(t_dit0);
     rep.used_multidiff = used_md;
     rep.peak_vram_gb = std::max(rep.peak_vram_gb, currentVramGb());
@@ -1302,36 +1133,69 @@ std::vector<FxChunkReport> FxEngine::runJob(
       throw std::runtime_error("cancelled");
     }
 
-    // 5. DiffVAE Decode -> Display RGB [0, 1] at work_h x work_w
+    // 5. DiffVAE Decode with latent history + constant req.seed + absolute noise_start_frame!
+    // Uses sp.pad_h * sp.pad_w in the 600M cap and guards first < ff_g so 8-frame latents are never decoded as slot 0.
     const auto t_dec0 = std::chrono::steady_clock::now();
+    int ff_first = 0;
+    if (ff_carry) {
+      ff_first = std::max(0, ff_g - 2);
+      while (ff_first < ff_g &&
+             (1.0 + 8.0 * (ff_g - ff_first + lf - 1)) * static_cast<double>(sp.pad_h) * sp.pad_w > 6.0e8) {
+        ++ff_first;
+      }
+    }
+    const bool ff_use_hist = ff_carry && (ff_first < ff_g);
+    const int ff_drop = ff_use_hist ? 8 * (ff_g - ff_first) : 0;
+    mx::array dec_latent = out_latent;
+    if (ff_use_hist) {
+      std::vector<mx::array> parts{mx::astype(
+          mx::slice(ff_prev_latent, {0, 0, ff_first, 0, 0}, {1, 128, ff_g + ff_shared, lh, lw}),
+          out_latent.dtype())};
+      if (ff_shared < lf) {
+        parts.push_back(mx::slice(out_latent, {0, 0, ff_shared, 0, 0}, {1, 128, lf, lh, lw}));
+      }
+      dec_latent = mx::concatenate(parts, 2);
+    }
+    const int64_t ff_noise_frame = ff_use_hist ? (ff_prev_start + 8LL * ff_first) : ch.start;
     DecodeResult dec = vae_decoder_.decodeToRgb(
-        out_latent, sp.top, sp.left, work_h, work_w, chunk_seed, req.vae_precision);
-    out_latent = mx::array(0.0f);
+        dec_latent, sp.top, sp.left, work_h, work_w, req.seed, req.vae_precision, 2, ff_noise_frame);
+    dec_latent = mx::array(0.0f);
     rep.decode_sec = elapsedSec(t_dec0);
     rep.used_vae_tiling = enc_tiled || dec.used_tiling;
     rep.fp32_fallback = dec.fp32_fallback_triggered;
     rep.peak_vram_gb = std::max(rep.peak_vram_gb, currentVramGb());
 
-    // Trim temporal padding back to exact ch.length
-    mx::array rgb_work_arr = (dec.rgb_fhw3.shape(0) > ch.length)
-                                 ? mx::slice(dec.rgb_fhw3, {0, 0, 0, 0}, {ch.length, work_h, work_w, 3})
-                                 : dec.rgb_fhw3;
+    // Slice exact ch.length frames starting at ff_drop
+    mx::array rgb_work_arr = mx::contiguous(
+        mx::slice(dec.rgb_fhw3, {ff_drop, 0, 0, 0}, {ff_drop + ch.length, work_h, work_w, 3}));
     mx::eval(rgb_work_arr);
+    dec.rgb_fhw3 = mx::array(0.0f);
+
+    // Save pre-resize work_h x work_w frame + latent for zero-roundtrip carryover to chunk ci+1
+    clearFfPrev();
+    if (want_causal_cont && ci + 1 < req.chunks.size()) {
+      const int next = req.chunks[ci + 1].start - ch.start;
+      if (next > 0 && next < ch.length) {
+        const float* wp = rgb_work_arr.data<float>() + static_cast<size_t>(next) * work_frame_rgb_elems;
+        ff_prev_shared_work.assign(wp, wp + work_frame_rgb_elems);
+        ff_prev_latent = out_latent;
+        ff_prev_start = ch.start;
+      }
+    }
+    out_latent = mx::array(0.0f);
 
     // Resize back to native orig_h x orig_w if WorkingScale or 960px floor changed working resolution,
-    // and retain native tail overlap frames for next chunk's causal continuation!
+    // and retain native tail overlap frames as fallback for non-8-aligned overlaps!
     if (work_h != orig_h || work_w != orig_w) {
       std::vector<float> native_rgb = resizeFramesBilinear(
           rgb_work_arr.data<float>(), ch.length, work_h, work_w, 3, orig_h, orig_w);
       rgb_work_arr = mx::array(0.0f);
-      dec.rgb_fhw3 = mx::array(0.0f);
       savePrevOverlapNative(native_rgb.data(), ch.length, ci);
       writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, native_rgb.data());
     } else {
       savePrevOverlapNative(rgb_work_arr.data<float>(), ch.length, ci);
       writeLtxfFp16RgbAtomic(rep.output_path, ch.length, orig_h, orig_w, rgb_work_arr.data<float>());
       rgb_work_arr = mx::array(0.0f);
-      dec.rgb_fhw3 = mx::array(0.0f);
     }
 
     mx::clear_cache();

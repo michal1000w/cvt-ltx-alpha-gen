@@ -151,6 +151,33 @@ int main() {
     CHECK(std::abs(endpointExactCosineWeight(0, 9) - 0.0f) < 1e-6f);
     CHECK(std::abs(endpointExactCosineWeight(4, 9) - 0.5f) < 1e-5f);
     CHECK(std::abs(endpointExactCosineWeight(8, 9) - 1.0f) < 1e-6f);
+
+    // Exhaustive multi-chunk invariant sweep (full coverage, monotonic, no triple-blending!)
+    for (int total : {1, 9, 17, 18, 54, 73, 74, 118, 122, 300}) {
+      for (int clen : {17, 33, 73}) {
+        for (bool source_edit : {false, true}) {
+          const int ov = fxChunkOverlap(clen, source_edit);
+          auto ch = planFxChunks(total, clen, ov);
+          CHECK(!ch.empty());
+          CHECK(ch.front().start == 0 && ch.front().overlap_with_prev == 0);
+          CHECK(ch.back().start + ch.back().length == total);
+          for (size_t i = 0; i < ch.size(); ++i) {
+            CHECK(ch[i].length > 0 && ch[i].length <= clen);
+            if (i > 0) {
+              CHECK(ch[i].start > ch[i - 1].start);
+              CHECK(ch[i].start < ch[i - 1].start + ch[i - 1].length);
+              CHECK(ch[i].overlap_with_prev == (ch[i - 1].start + ch[i - 1].length) - ch[i].start);
+              CHECK(ch[i].length >= ch[i].overlap_with_prev + 1);
+            }
+            if (i >= 2) {
+              // Zero triple-blending invariant with endpoint-exact weights (w(0)=0, w(O-1)=1):
+              // chunk i starts no earlier than the last frame of chunk i-2 (where chunk i-2 has weight 0).
+              CHECK(ch[i].start >= ch[i - 2].start + ch[i - 2].length - 1);
+            }
+          }
+        }
+      }
+    }
   }
 
   // 7. LTXF 4-ch direct split unpack roundtrip + path/symlink containment security
