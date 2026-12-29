@@ -172,6 +172,17 @@ int main() {
     CHECK(autoDetectInputColorSpace(true, 0.98f, 0.48f, 0.82f, true) == kCsSrgbDisplay);
   }
 
+  // float32 <-> float16 safe roundtrip (including HDR values > 1.0, negative, NaN/Inf)
+  {
+    const float vals[] = {0.0f, -0.5f, 0.125f, 0.5f, 1.0f, 3.25f, 12.5f};
+    for (float v : vals) {
+      float rt = halfToFloatFx(floatToHalfFx(v));
+      CHECK(std::fabs(rt - v) < 1e-2f);
+    }
+    CHECK(std::isfinite(halfToFloatFx(floatToHalfFx(std::numeric_limits<float>::quiet_NaN()))));
+    CHECK(std::isfinite(halfToFloatFx(floatToHalfFx(std::numeric_limits<float>::infinity()))));
+  }
+
   std::cout << "fx_test_cache_composite: ALL PASS\n";
   return 0;
 }

@@ -99,6 +99,7 @@ add_custom_target(fx_bundle_resources ALL
           "${CMAKE_SOURCE_DIR}/fx_worker/fx_prompt.py"
           "${CMAKE_SOURCE_DIR}/fx_worker/fx_enhance_cli.py"
           "${CMAKE_SOURCE_DIR}/fx_worker/fx_encode_cli.py"
+          "${CMAKE_SOURCE_DIR}/fx_worker/fx_capture_fusion.py"
           "${CMAKE_SOURCE_DIR}/fx_worker/fx_dummy_worker.py"
           "${FX_BUNDLE_DIR}/Contents/Resources/worker/"
   COMMAND ${CMAKE_COMMAND} -E copy

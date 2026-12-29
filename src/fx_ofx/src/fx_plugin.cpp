@@ -219,6 +219,45 @@ constexpr const char* kPActiveJobId = "activeJobId";
 constexpr const char* kPRefreshTick = "refreshTick";
 constexpr const char* kPEnhancedSource = "enhancedSourcePrompt";
 constexpr const char* kPDetectedInCs = "detectedInputCs";
+constexpr const char* kPCaptureToken = "captureToken";
+
+// Active Fusion render-capture sessions (keyed by captureToken; driven by fx_capture_fusion.py).
+// Avoids calling OFX::Clip::fetchImage() from changedParam() on Fusion's Qt UI thread (which deadlocks
+// Fusion::Input::GetSourceTagList -> MsgPort::Wait and misses animated masks).
+struct FxCaptureRun {
+  std::mutex mu;
+  std::string dir;
+  std::atomic<int> first{0};
+  std::atomic<int> last{-1};
+  bool need_mask_ch = false;
+  int channels = 3;
+  int gsrc = 0;
+  int g_ch_mode = 0;
+  bool g1_conn = false;
+  bool g2_conn = false;
+  int input_cs_sel = kCsAuto;
+
+  int width = 0;
+  int height = 0;
+  bool any_float = false;
+  float cs_max_v = 0.0f;
+  std::vector<float> cs_lumas;
+  std::map<int, bool> cs_sampled;
+  std::map<int, bool> capture_claimed;
+  std::map<int, bool> captured_frames;
+  std::string problem;
+  std::atomic<bool> stop{false};
+  std::atomic<double> answered_sec{0.0};
+};
+
+std::mutex gFxCaptureMu;
+std::map<std::string, std::shared_ptr<FxCaptureRun>> gFxCaptures;
+std::atomic<int> gFxCapturing{0};
+std::atomic<uint64_t> gFxCaptureSeq{1};
+
+inline double monoSecondsNow() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 inline bool isTruthyEnvFlag(const char* name) {
   const char* v = std::getenv(name);
@@ -870,6 +909,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pRefreshTick_ = fetchIntParam(kPRefreshTick);
     pEnhancedSource_ = fetchStringParam(kPEnhancedSource);
     pDetectedInCs_ = fetchIntParam(kPDetectedInCs);
+    pCaptureToken_ = fetchStringParam(kPCaptureToken);
 
     // Initialize empty nodeId / modelDir / cacheDir ONCE without ever clobbering saved project values!
     std::string nid;
@@ -886,7 +926,18 @@ class LtxFxPlugin : public OFX::ImageEffect {
   }
 
   ~LtxFxPlugin() override {
-    stopWatcher();
+    closing_.store(true);
+    captureStop_.store(true);
+    stopWatcher(/*join_all=*/true);
+    if (capturer_.joinable()) capturer_.join();
+  }
+
+  bool hostIsResolve() const {
+    const OFX::ImageEffectHostDescription* hd = OFX::getImageEffectHostDescription();
+    if (!hd) return true;
+    std::string hn = hd->hostName + " " + hd->hostLabel;
+    for (char& c : hn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return hn.find("resolve") != std::string::npos;
   }
 
   bool isFusionPage() const {
@@ -988,37 +1039,66 @@ class LtxFxPlugin : public OFX::ImageEffect {
     pRefreshTick_->setValue(getInt(pRefreshTick_) + 1);
   }
 
-  void stopWatcher() {
+  struct WatcherSlot {
+    std::shared_ptr<std::atomic<bool>> stop = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+    std::thread th;
+  };
+
+  void stopWatcher(bool join_all = false) {
+    // Non-blocking stop when called from changedParam() (prevents UI-thread vs watcher setValue() AB-BA deadlock!).
+    // Full join runs only in ~LtxFxPlugin() when join_all == true.
+    std::vector<std::unique_ptr<WatcherSlot>> to_join;
     {
       std::lock_guard<std::mutex> lk(watchMu_);
-      watchStop_ = true;
+      for (auto& slot : watchers_) {
+        slot->stop->store(true);
+      }
+      auto it = watchers_.begin();
+      while (it != watchers_.end()) {
+        if (join_all || (*it)->done->load()) {
+          to_join.push_back(std::move(*it));
+          it = watchers_.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
     watchCv_.notify_all();
-    if (watcher_.joinable()) watcher_.join();
+    for (auto& slot : to_join) {
+      if (slot->th.joinable()) slot->th.join();
+    }
   }
 
   void startWatcher(const std::string& job_id, const std::string& cache_dir) {
-    stopWatcher();
-    {
-      std::lock_guard<std::mutex> lk(watchMu_);
-      watchStop_ = false;
-    }
-    watcher_ = std::thread([this, job_id, cache_dir]() {
+    stopWatcher(/*join_all=*/false);
+    auto slot = std::unique_ptr<WatcherSlot>(new WatcherSlot());
+    auto stop_flag = slot->stop;
+    auto done_flag = slot->done;
+    slot->th = std::thread([this, job_id, cache_dir, stop_flag, done_flag]() {
+      struct DoneGuard {
+        std::shared_ptr<std::atomic<bool>> d;
+        ~DoneGuard() { d->store(true); }
+      } dg{done_flag};
       const std::string jpath = cache_dir + "/jobs/" + job_id + ".json";
       std::string last_status;
       int last_done = -1;
       bool populated_enh = false;
       const auto t0 = std::chrono::steady_clock::now();
-      while (true) {
+      while (!stop_flag->load() && !closing_.load()) {
         {
           std::unique_lock<std::mutex> lk(watchMu_);
-          if (watchCv_.wait_for(lk, std::chrono::milliseconds(400), [this]() { return watchStop_; })) {
+          if (watchCv_.wait_for(lk, std::chrono::milliseconds(400), [&]() {
+                return stop_flag->load() || closing_.load();
+              })) {
             break;
           }
         }
+        if (stop_flag->load() || closing_.load()) break;
         if (std::chrono::steady_clock::now() - t0 > std::chrono::hours(6)) break;
         FxJobStatus js = readFxJobStatusJson(jpath);
         if (!js.valid) continue;
+        if (stop_flag->load() || closing_.load()) break;
         try {
           if (!js.status.empty() && js.status != last_status) {
             last_status = js.status;
@@ -1048,9 +1128,11 @@ class LtxFxPlugin : public OFX::ImageEffect {
         }
       }
     });
+    std::lock_guard<std::mutex> lk(watchMu_);
+    watchers_.push_back(std::move(slot));
   }
 
-  bool safeGetSourceRod(double time, OfxRectD& rod, double fallback_time = -1e30) const {
+  bool safeGetSourceRod(double time, OfxRectD& rod, double fallback_time = -1e30, bool allow_fetch_probe = true) const {
     if (!srcClip_ || !srcClip_->isConnected()) return false;
     try {
       rod = srcClip_->getRegionOfDefinition(time);
@@ -1062,6 +1144,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
         if (rod.x2 > rod.x1 && rod.y2 > rod.y1) return true;
       } catch (...) {}
     }
+    if (!allow_fetch_probe) return false;
     try {
       std::unique_ptr<OFX::Image> probe(srcClip_->fetchImage(time));
       if (probe) {
@@ -1076,7 +1159,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
     return false;
   }
 
-  void computeCompFrameRange(double cur_time, int& out_first, int& out_last) {
+  void computeCompFrameRange(double cur_time, int& out_first, int& out_last, bool allow_fetch_probe = true) {
     OfxRangeD sr{cur_time, cur_time};
     try { sr = srcClip_->getFrameRange(); } catch (...) {}
     double lo = sr.min;
@@ -1111,8 +1194,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
     out_first = static_cast<int>(std::llround(lo));
     out_last = static_cast<int>(std::llround(hi));
 
-    // Defensive boundary probe: Resolve/Fusion sometimes reports exclusive end frame (e.g. 271 on 270f clip)
-    if (out_last > out_first) {
+    // Defensive boundary probe (ONLY on Edit/Color where fetchImage in changedParam is safe; Fusion clamps via fuscript!)
+    if (allow_fetch_probe && out_last > out_first) {
       bool end_ok = false;
       try {
         std::unique_ptr<OFX::Image> p(srcClip_->fetchImage(static_cast<double>(out_last)));
@@ -1128,8 +1211,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
   }
 
   bool getRegionOfDefinition(const OFX::RegionOfDefinitionArguments& args, OfxRectD& rod) override {
-    // Strictly return Source RoD (never the OpenFX General-context union of all 4 clips!)
-    return safeGetSourceRod(args.time, rod);
+    // Strictly return Source RoD (never call fetchImage inside getRegionOfDefinition!)
+    return safeGetSourceRod(args.time, rod, -1e30, /*allow_fetch_probe=*/false);
   }
 
   void getClipPreferences(OFX::ClipPreferencesSetter& prefs) override {
@@ -1174,8 +1257,8 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const double pad_gy = static_cast<double>(std::max(eff_a_exp + 2 * eff_a_fea, (view_mode == 2 ? g_exp : 0)) + 4) / rsy;
 
     OfxRectD src_rod{};
-    const bool has_rod = safeGetSourceRod(args.time, src_rod);
-    const bool need_full_rod = (ecm > 0.001 && has_rod);
+    const bool has_rod = safeGetSourceRod(args.time, src_rod, -1e30, /*allow_fetch_probe=*/false);
+    const bool need_full_rod = has_rod && (ecm > 0.001 || gFxCapturing.load(std::memory_order_relaxed) > 0);
 
     auto padRect = [](const OfxRectD& r, double px, double py) -> OfxRectD {
       return {r.x1 - px, r.y1 - py, r.x2 + px, r.y2 + py};
@@ -1369,6 +1452,200 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const bool src_covers_full_rod =
         (sb_live.x1 <= exp_x1 + 1 && sb_live.y1 <= exp_y1 + 1 &&
          sb_live.x2 >= exp_x2 - 1 && sb_live.y2 >= exp_y2 - 1);
+
+    // Passive scene lighting/warmth telemetry cache (used by Enhance Prompt on Fusion without calling fetchImage in changedParam!)
+    if (src_covers_full_rod && !hasCachedTelemetry_.load(std::memory_order_relaxed)) {
+      const int tel_cs = resolveConcreteInputCs(src.get(), true);
+      const int tw = sb_live.x2 - sb_live.x1, th = sb_live.y2 - sb_live.y1;
+      if (tw > 0 && th > 0) {
+        const int sx = std::max(1, tw / 32), sy = std::max(1, th / 32);
+        double sum_l = 0.0, sum_r = 0.0, sum_b = 0.0;
+        int cnt = 0;
+        for (int y = sb_live.y1; y < sb_live.y2; y += sy) {
+          for (int x = sb_live.x1; x < sb_live.x2; x += sx) {
+            float r, g, bl, a;
+            readSrcRgbaPixel(src.get(), x, y, r, g, bl, a);
+            float dr, dg, db;
+            colorSpaceToDisplaySrgb(r, g, bl, tel_cs, dr, dg, db);
+            sum_l += 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+            sum_r += dr;
+            sum_b += db;
+            ++cnt;
+          }
+        }
+        if (cnt > 0) {
+          const double ml = sum_l / cnt;
+          const double rb = (sum_r - sum_b) / cnt;
+          std::lock_guard<std::mutex> lk(telemetryMu_);
+          cachedLighting_ = (ml < 0.22) ? "low-key night or moody dim lighting"
+                          : (ml < 0.45) ? "soft overcast or shaded daylight"
+                          : (ml < 0.72) ? "bright natural daylight"
+                                        : "high-key bright sunlight";
+          cachedWarmth_ = (rb > 0.06) ? "warm golden-amber"
+                        : (rb < -0.06) ? "cool blue-cyan"
+                                       : "neutral balanced";
+          hasCachedTelemetry_.store(true, std::memory_order_relaxed);
+        }
+      }
+    }
+
+    // Active Fusion render-capture hook (fast atomic guard = zero overhead during normal 60fps playback!).
+    // Driven by fx_capture_fusion.py via fuscript comp:Render(), delivering every frame's exact Source & animated GuideMasks
+    // completely off the UI thread with zero Fusion AB-BA deadlock.
+    if (gFxCapturing.load(std::memory_order_relaxed) > 0 && pCaptureToken_) {
+      std::string cap_tok;
+      pCaptureToken_->getValue(cap_tok);
+      if (!cap_tok.empty()) {
+        std::shared_ptr<FxCaptureRun> run;
+        {
+          std::lock_guard<std::mutex> lk(gFxCaptureMu);
+          auto it = gFxCaptures.find(cap_tok);
+          if (it != gFxCaptures.end()) run = it->second;
+        }
+        const int rf = run ? run->first.load(std::memory_order_relaxed) : 0;
+        const int rl = run ? run->last.load(std::memory_order_relaxed) : -1;
+        if (run && !run->stop.load() &&
+            std::abs(args.time - static_cast<double>(frame)) < 1e-3 &&
+            frame >= rf && frame <= rl &&
+            std::abs(args.renderScale.x - 1.0) < 0.01 &&
+            std::abs(args.renderScale.y - 1.0) < 0.01 &&
+            sb_live.x2 > sb_live.x1 && sb_live.y2 > sb_live.y1) {
+          const int fw = src_rod.x2 - src_rod.x1;
+          const int fh = src_rod.y2 - src_rod.y1;
+          if (fw > 0 && fh > 0 && fw <= 8192 && fh <= 8192) {
+            bool do_capture = false;
+            {
+              std::lock_guard<std::mutex> lk(run->mu);
+              if (!run->capture_claimed[frame]) {
+                if (run->width == 0 && run->height == 0) {
+                  run->width = fw;
+                  run->height = fh;
+                  run->capture_claimed[frame] = true;
+                  do_capture = true;
+                } else if (run->width != fw || run->height != fh) {
+                  if (run->problem.empty()) {
+                    run->problem = "Frame dimensions changed during Fusion capture (" +
+                                   std::to_string(fw) + "x" + std::to_string(fh) + ").";
+                  }
+                } else {
+                  run->capture_claimed[frame] = true;
+                  do_capture = true;
+                }
+              }
+            }
+            if (do_capture) {
+              const int ch = run->channels;
+              const bool direct_srgb = (run->input_cs_sel >= kCsSrgbDisplay && run->input_cs_sel < kNumColorSpaces);
+              std::vector<uint16_t> fp16_buf(static_cast<size_t>(fw) * fh * ch, 0u);
+              const bool want_cs_stats = !direct_srgb &&
+                  (frame == rf || frame == (rf + rl) / 2 || frame == rl);
+              const int cs_sx = std::max(1, fw / 32), cs_sy = std::max(1, fh / 32);
+              std::vector<float> local_lumas;
+              float local_max_v = 0.0f;
+              if (want_cs_stats) local_lumas.reserve(1200);
+
+              for (int y_td = 0; y_td < fh; ++y_td) {
+                const int y_bu = fh - 1 - y_td;
+                const int sy = src_rod.y1 + y_bu;
+                for (int x = 0; x < fw; ++x) {
+                  const int sx = src_rod.x1 + x;
+                  float r, g, b, a;
+                  readSrcRgbaPixel(src.get(), sx, sy, r, g, b, a);
+                  if (want_cs_stats && (y_bu % cs_sy == 0) && (x % cs_sx == 0) &&
+                      std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                    local_max_v = std::max(local_max_v, std::max(r, std::max(g, b)));
+                    local_lumas.push_back(std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * b));
+                  }
+                  float or_v = r, og_v = g, ob_v = b;
+                  if (direct_srgb) {
+                    colorSpaceToDisplaySrgb(r, g, b, run->input_cs_sel, or_v, og_v, ob_v);
+                  }
+                  const size_t o = (static_cast<size_t>(y_td) * fw + x) * ch;
+                  fp16_buf[o + 0] = floatToHalfFx(or_v);
+                  fp16_buf[o + 1] = floatToHalfFx(og_v);
+                  fp16_buf[o + 2] = floatToHalfFx(ob_v);
+                  if (ch == 4) {
+                    float mv = 0.0f;
+                    if (run->gsrc == 3) {
+                      mv = 1.0f;
+                    } else if (run->gsrc == 2 || (run->gsrc == 0 && !run->g1_conn && !run->g2_conn)) {
+                      mv = a;
+                    } else {
+                      float v1 = 0.0f, v2 = 0.0f;
+                      if (g1) {
+                        int mx, my;
+                        mapMaskCoord(sx, sy, src_rod, g1_rod, uv_g1, 1.0, 1.0, mx, my);
+                        v1 = readRawMaskPixel(g1.get(), mx, my, run->g_ch_mode, av_g1);
+                      }
+                      if (g2) {
+                        int mx, my;
+                        mapMaskCoord(sx, sy, src_rod, g2_rod, uv_g2, 1.0, 1.0, mx, my);
+                        v2 = readRawMaskPixel(g2.get(), mx, my, run->g_ch_mode, av_g2);
+                      }
+                      mv = std::max(v1, v2);
+                    }
+                    fp16_buf[o + 3] = floatToHalfFx(clamp01Fx(mv));
+                  }
+                }
+              }
+
+              const std::string raw_path = run->dir + "/" + std::to_string(frame) + ".raw";
+              const std::string part_path = raw_path + ".part";
+              int fd = ::open(part_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+              bool wrote_ok = false;
+              if (fd >= 0) {
+                wrote_ok = writeExactFd(fd, fp16_buf.data(), fp16_buf.size() * sizeof(uint16_t));
+                ::close(fd);
+              }
+              if (wrote_ok && ::rename(part_path.c_str(), raw_path.c_str()) == 0) {
+                std::lock_guard<std::mutex> lk(run->mu);
+                run->captured_frames[frame] = true;
+                if (src->getPixelDepth() == OFX::eBitDepthFloat) run->any_float = true;
+                if (want_cs_stats && !run->cs_sampled[frame]) {
+                  run->cs_sampled[frame] = true;
+                  run->cs_max_v = std::max(run->cs_max_v, local_max_v);
+                  run->cs_lumas.insert(run->cs_lumas.end(), local_lumas.begin(), local_lumas.end());
+                }
+              } else {
+                ::unlink(part_path.c_str());
+                std::lock_guard<std::mutex> lk(run->mu);
+                if (run->problem.empty()) run->problem = "Failed writing captured frame " + std::to_string(frame);
+              }
+              run->answered_sec.store(monoSecondsNow(), std::memory_order_relaxed);
+            }
+          }
+          // Pass Source straight through to dst so the viewer stays responsive during capture (zero setValue!).
+          const OfxRectI& win = args.renderWindow;
+          const OFX::PixelComponentEnum dcomp = dst->getPixelComponents();
+          const int dc = (dcomp == OFX::ePixelComponentRGBA) ? 4 : (dcomp == OFX::ePixelComponentRGB ? 3 : 1);
+          const OFX::BitDepthEnum ddepth = dst->getPixelDepth();
+          for (int y = win.y1; y < win.y2; ++y) {
+            for (int x = win.x1; x < win.x2; ++x) {
+              float r, g, b, a;
+              readSrcRgbaPixel(src.get(), x, y, r, g, b, a);
+              void* dp = dst->getPixelAddress(x, y);
+              if (!dp) continue;
+              if (ddepth == OFX::eBitDepthFloat) {
+                float* p = static_cast<float*>(dp);
+                if (dc >= 3) { p[0] = r; p[1] = g; p[2] = b; if (dc == 4) p[3] = a; }
+                else p[0] = a;
+              } else if (ddepth == OFX::eBitDepthUShort) {
+                uint16_t* p = static_cast<uint16_t*>(dp);
+                auto q16 = [](float v) { return static_cast<uint16_t>(std::lround(clamp01Fx(v) * 65535.0f)); };
+                if (dc >= 3) { p[0] = q16(r); p[1] = q16(g); p[2] = q16(b); if (dc == 4) p[3] = q16(a); }
+                else p[0] = q16(a);
+              } else if (ddepth == OFX::eBitDepthUByte) {
+                uint8_t* p = static_cast<uint8_t*>(dp);
+                auto q8 = [](float v) { return static_cast<uint8_t>(std::lround(clamp01Fx(v) * 255.0f)); };
+                if (dc >= 3) { p[0] = q8(r); p[1] = q8(g); p[2] = q8(b); if (dc == 4) p[3] = q8(a); }
+                else p[0] = q8(a);
+              }
+            }
+          }
+          return;
+        }
+      }
+    }
 
     const std::string resolved_mode = resolveEffectiveFxMode();
     const int resolved_in_cs = resolveConcreteInputCs(src.get(), src_covers_full_rod);
@@ -1817,10 +2094,18 @@ class LtxFxPlugin : public OFX::ImageEffect {
     const std::string enhance_cli = bundleRootDir() + "/Resources/worker/fx_enhance_cli.py";
     const std::string resolved_mode = resolveEffectiveFxMode();
 
-    // Fast <2ms scene lighting/warmth telemetry from current frame so the preview matches Process!
+    // Fast <2ms scene lighting/warmth telemetry:
+    // On Fusion page, NEVER call srcClip_->fetchImage() from changedParam() (prevents Fusion MsgPort::Wait deadlock!);
+    // use the passive telemetry cached by render() instead.
     std::string lighting = "natural cinematic lighting";
     std::string warmth = "neutral balanced";
-    if (srcClip_ && srcClip_->isConnected()) {
+    if (isFusionPage()) {
+      std::lock_guard<std::mutex> lk(telemetryMu_);
+      if (hasCachedTelemetry_.load(std::memory_order_relaxed)) {
+        lighting = cachedLighting_;
+        warmth = cachedWarmth_;
+      }
+    } else if (srcClip_ && srcClip_->isConnected()) {
       try {
         std::unique_ptr<OFX::Image> img(srcClip_->fetchImage(cur_time));
         if (img) {
@@ -1903,7 +2188,12 @@ class LtxFxPlugin : public OFX::ImageEffect {
   }
 
   void onCancelClicked() {
-    stopWatcher();
+    stopWatcher(/*join_all=*/false);
+    if (capturing_.load()) {
+      captureStop_.store(true);
+      pStatus_->setValue("Cancelling Fusion frame capture...");
+      return;
+    }
     std::string active_job, cache_dir;
     pActiveJobId_->getValue(active_job);
     pCacheDir_->getValue(cache_dir);
@@ -1916,8 +2206,386 @@ class LtxFxPlugin : public OFX::ImageEffect {
     startWatcher(active_job, cache_dir);
   }
 
+  struct FxProcessSnap {
+    std::string node_id;
+    std::string job_id;
+    std::string model_dir;
+    std::string cache_dir;
+    std::string py_exe;
+    std::string worker_dir;
+    std::string engine_bin;
+    std::string sock_path;
+    std::string host_name;  // "resolve" or "fusion"
+    bool use_dummy = false;
+    std::string resolved_mode;
+    std::string raw_prompt;
+    std::string effective_prompt;
+    bool use_previewed_enh = false;
+    bool auto_enhance = true;
+    int mask_gen_mode = 0;
+    double ai_strength = 0.70;
+    int quality_idx = 0;
+    int work_scale_idx = 1;
+    int chunk_idx = 0;
+    int sampler_idx = 0;
+    int vae_prec_idx = 0;
+    int seed = 42;
+    bool unload_after = true;
+    double cache_cap_gb = 100.0;
+    int gsrc = 0;
+    int g_ch_mode = 0;
+    int guide_expand_px = 16;
+    bool invert_guide = false;
+    bool g1_conn = false;
+    bool g2_conn = false;
+    int input_cs_sel = kCsAuto;
+    bool custom_range = false;
+    int first_f = 0;
+    int last_f = 0;
+    int est_w = 1920;
+    int est_h = 1080;
+    double fps = 24.0;
+    bool need_mask_ch = false;
+    int channels = 3;
+  };
+
+  static std::string buildParamSignatureFromSnap(const FxProcessSnap& s, int resolved_in_cs) {
+    const std::string& sig_prompt = s.use_previewed_enh ? s.effective_prompt : s.raw_prompt;
+    std::ostringstream os;
+    os << (s.use_dummy ? kDummyVersion : kModelVersion)
+       << "|m=" << s.resolved_mode
+       << "|cs=" << resolved_in_cs
+       << "|p=" << sha256HexStr(sig_prompt).substr(0, 24)
+       << "|ae=" << ((!s.use_previewed_enh && s.auto_enhance) ? 1 : 0)
+       << "|mg=" << s.mask_gen_mode
+       << "|as=" << static_cast<int>(std::llround(s.ai_strength * 1000.0))
+       << "|q=" << s.quality_idx
+       << "|ws=" << s.work_scale_idx
+       << "|gs=" << s.gsrc
+       << "|gc=" << s.g_ch_mode
+       << "|ge=" << s.guide_expand_px
+       << "|gi=" << (s.invert_guide ? 1 : 0)
+       << "|ch=" << s.chunk_idx
+       << "|sm=" << s.sampler_idx
+       << "|vp=" << s.vae_prec_idx
+       << "|sd=" << s.seed;
+    return sha256HexStr(os.str()).substr(0, 24);
+  }
+
+  void runFusionCaptureAndProcess(FxProcessSnap snap) {
+    struct CapGuard {
+      std::atomic<bool>& flag;
+      ~CapGuard() { flag.store(false); }
+    } cg{capturing_};
+
+    auto setStatusSafe = [&](const std::string& msg) {
+      if (closing_.load()) return;
+      try { pStatus_->setValue(msg); } catch (...) {}
+    };
+
+    const int n_est = std::max(1, snap.last_f - snap.first_f + 1);
+    const uint64_t est_bytes = static_cast<uint64_t>(n_est) * snap.est_w * snap.est_h * snap.channels * 2ULL;
+    const std::string staging_dir = chooseFxStagingDir(snap.cache_dir, est_bytes * 2ULL);
+    const std::string token = "fxcap-" + randomHexId24() + "-" + std::to_string(gFxCaptureSeq.fetch_add(1));
+
+    auto run = std::make_shared<FxCaptureRun>();
+    run->dir = staging_dir + "/ltxfx_cap_" + token;
+    run->first.store(snap.first_f);
+    run->last.store(snap.last_f);
+    run->need_mask_ch = snap.need_mask_ch;
+    run->channels = snap.channels;
+    run->gsrc = snap.gsrc;
+    run->g_ch_mode = snap.g_ch_mode;
+    run->g1_conn = snap.g1_conn;
+    run->g2_conn = snap.g2_conn;
+    run->input_cs_sel = snap.input_cs_sel;
+    run->answered_sec.store(monoSecondsNow());
+
+    if (::mkdir(run->dir.c_str(), 0700) != 0) {
+      setStatusSafe("LTX-FX capture failed: could not create staging folder " + run->dir);
+      return;
+    }
+
+    auto cleanupCaptureDir = [&]() {
+      const int f_lo = std::min(snap.first_f, run->first.load());
+      const int f_hi = std::max(snap.last_f, run->last.load());
+      for (int f = f_lo; f <= f_hi; ++f) {
+        ::unlink((run->dir + "/" + std::to_string(f) + ".raw").c_str());
+        ::unlink((run->dir + "/" + std::to_string(f) + ".raw.part").c_str());
+      }
+      ::rmdir(run->dir.c_str());
+    };
+
+    {
+      std::lock_guard<std::mutex> lk(gFxCaptureMu);
+      gFxCaptures[token] = run;
+    }
+    gFxCapturing.fetch_add(1);
+
+    const std::string cap_script = snap.worker_dir + "/fx_capture_fusion.py";
+    std::vector<std::string> argv = {
+        snap.py_exe, "-I", "-B", cap_script,
+        snap.host_name, snap.node_id, token,
+        std::to_string(snap.first_f), std::to_string(snap.last_f),
+        snap.custom_range ? "1" : "0",
+    };
+
+    ltxag::WorkerProcess proc;
+    std::string err, said;
+    int eff_first = snap.first_f;
+    int eff_last = snap.last_f;
+    const bool started = proc.start(argv, ltxag::cleanEnvironment(), err);
+    bool running = started;
+    std::vector<std::string> lines;
+    constexpr double kQuietTimeoutSec = 300.0;
+    while (running && err.empty()) {
+      lines.clear();
+      running = proc.readLines(200, lines);
+      for (const std::string& l : lines) {
+        if (l.rfind("LTXFX RANGE ", 0) == 0) {
+          int rf = eff_first, rl = eff_last;
+          if (std::sscanf(l.c_str() + 12, "%d %d", &rf, &rl) == 2 && rl >= rf) {
+            eff_first = rf;
+            eff_last = rl;
+            run->first.store(eff_first);
+            run->last.store(eff_last);
+          }
+        } else if (l.rfind("LTXFX ", 0) == 0) {
+          said = l.substr(6);
+        }
+      }
+      if (captureStop_.load() || closing_.load()) {
+        err = "Cancelled.";
+      } else if (monoSecondsNow() - run->answered_sec.load(std::memory_order_relaxed) > kQuietTimeoutSec) {
+        err = "Fusion did not deliver frames within 5 minutes.";
+      }
+    }
+
+    run->stop.store(true);
+    if (started) {
+      if (running) {
+        proc.kill();
+        std::vector<std::string> abort_argv = {
+            snap.py_exe, "-I", "-B", cap_script, snap.host_name, snap.node_id, "--abort"
+        };
+        std::string ignored;
+        ltxag::launchDetached(abort_argv, ltxag::cleanEnvironment(), ignored);
+      }
+      proc.wait();
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(gFxCaptureMu);
+      gFxCaptures.erase(token);
+    }
+    gFxCapturing.fetch_sub(1);
+
+    if (!err.empty()) {
+      cleanupCaptureDir();
+      setStatusSafe("LTX-FX capture stopped: " + err);
+      return;
+    }
+    if (said != "DONE") {
+      cleanupCaptureDir();
+      const std::string reason = (said.rfind("PROBLEM ", 0) == 0)
+          ? said.substr(8)
+          : (!run->problem.empty() ? run->problem : "Fusion capture did not complete.");
+      setStatusSafe("LTX-FX: " + reason);
+      return;
+    }
+
+    int W = 0, H = 0;
+    bool any_float = false;
+    float cs_max_v = 0.0f;
+    std::vector<float> cs_lumas;
+    {
+      std::lock_guard<std::mutex> lk(run->mu);
+      if (!run->problem.empty()) {
+        const std::string prob = run->problem;
+        cleanupCaptureDir();
+        setStatusSafe("LTX-FX capture error: " + prob);
+        return;
+      }
+      // Trim exclusive end frame if [eff_first..eff_last-1] all arrived while eff_last did not
+      if (eff_last > eff_first && !run->captured_frames[eff_last] && run->captured_frames[eff_last - 1]) {
+        eff_last -= 1;
+      }
+      for (int f = eff_first; f <= eff_last; ++f) {
+        if (!run->captured_frames[f]) {
+          cleanupCaptureDir();
+          setStatusSafe("Fusion did not deliver frame " + std::to_string(f) + " of " +
+                        std::to_string(eff_first) + "-" + std::to_string(eff_last) + ".");
+          return;
+        }
+      }
+      W = run->width;
+      H = run->height;
+      any_float = run->any_float;
+      cs_max_v = run->cs_max_v;
+      cs_lumas = std::move(run->cs_lumas);
+    }
+    if (W <= 0 || H <= 0) {
+      cleanupCaptureDir();
+      setStatusSafe("Fusion delivered empty frame dimensions.");
+      return;
+    }
+
+    // Resolve concrete Input Color Space (Auto uses captured first/mid/last luma stats!)
+    int resolved_in_cs = snap.input_cs_sel;
+    if (resolved_in_cs < kCsSrgbDisplay || resolved_in_cs >= kNumColorSpaces) {
+      if (!cs_lumas.empty()) {
+        std::sort(cs_lumas.begin(), cs_lumas.end());
+        const float p50 = cs_lumas[cs_lumas.size() / 2];
+        const float p95 = cs_lumas[std::min(cs_lumas.size() - 1, (cs_lumas.size() * 95) / 100)];
+        resolved_in_cs = autoDetectInputColorSpace(/*is_fusion=*/true, cs_max_v, p50, p95, any_float);
+      } else {
+        resolved_in_cs = kCsSrgbDisplay;
+      }
+    }
+    if (resolved_in_cs < kCsSrgbDisplay || resolved_in_cs >= kNumColorSpaces) {
+      resolved_in_cs = kCsSrgbDisplay;
+    }
+
+    const int n_frames = eff_last - eff_first + 1;
+    const std::string param_sig = buildParamSignatureFromSnap(snap, resolved_in_cs);
+    const std::string in_bin = staging_dir + "/ltxfx_job_" + snap.job_id + "_in.bin";
+
+    LtxfStreamWriter writer;
+    std::string werr;
+    if (!writer.open(in_bin, W, H, n_frames, snap.channels, &werr)) {
+      cleanupCaptureDir();
+      setStatusSafe("Staging error: " + werr);
+      return;
+    }
+
+    const bool direct_srgb = (snap.input_cs_sel >= kCsSrgbDisplay && snap.input_cs_sel < kNumColorSpaces);
+    const size_t n_elems = static_cast<size_t>(W) * H * snap.channels;
+    std::vector<uint16_t> raw_fp16(n_elems);
+    std::vector<float> frame_f32(n_elems);
+    for (int i = 0; i < n_frames; ++i) {
+      if (captureStop_.load() || closing_.load()) {
+        writer.close();
+        ::unlink(in_bin.c_str());
+        cleanupCaptureDir();
+        setStatusSafe("LTX-FX staging cancelled.");
+        return;
+      }
+      const int f = eff_first + i;
+      const std::string raw_path = run->dir + "/" + std::to_string(f) + ".raw";
+      int fd = ::open(raw_path.c_str(), O_RDONLY | O_NOFOLLOW);
+      const bool ok_rd = (fd >= 0) && readExactFd(fd, raw_fp16.data(), n_elems * sizeof(uint16_t));
+      if (fd >= 0) ::close(fd);
+      if (!ok_rd) {
+        writer.close();
+        ::unlink(in_bin.c_str());
+        cleanupCaptureDir();
+        setStatusSafe("Failed reading captured frame " + std::to_string(f));
+        return;
+      }
+      if (direct_srgb) {
+        for (size_t k = 0; k < n_elems; ++k) frame_f32[k] = halfToFloatFx(raw_fp16[k]);
+      } else {
+        const size_t npx = static_cast<size_t>(W) * H;
+        for (size_t p = 0; p < npx; ++p) {
+          const size_t o = p * snap.channels;
+          const float r = halfToFloatFx(raw_fp16[o + 0]);
+          const float g = halfToFloatFx(raw_fp16[o + 1]);
+          const float b = halfToFloatFx(raw_fp16[o + 2]);
+          float dr, dg, db;
+          colorSpaceToDisplaySrgb(r, g, b, resolved_in_cs, dr, dg, db);
+          frame_f32[o + 0] = dr;
+          frame_f32[o + 1] = dg;
+          frame_f32[o + 2] = db;
+          if (snap.channels == 4) frame_f32[o + 3] = clamp01Fx(halfToFloatFx(raw_fp16[o + 3]));
+        }
+      }
+      if (!writer.writeFrameFloat32(frame_f32.data(), &werr)) {
+        writer.close();
+        ::unlink(in_bin.c_str());
+        cleanupCaptureDir();
+        setStatusSafe("Staging write failed: " + werr);
+        return;
+      }
+    }
+    writer.close();
+    cleanupCaptureDir();
+
+    // Write job config JSON atomically and launch detached fx_job.py
+    ::mkdir(snap.cache_dir.c_str(), 0700);
+    ::mkdir((snap.cache_dir + "/jobs").c_str(), 0700);
+    const std::string cfg_path = snap.cache_dir + "/jobs/cfg_" + snap.job_id + ".json";
+    const std::string worker_py = snap.worker_dir + "/fx_job.py";
+
+    std::ostringstream js;
+    js.imbue(std::locale::classic());
+    js << "{"
+       << "\"node_id\":\"" << snap.node_id << "\","
+       << "\"job_id\":\"" << snap.job_id << "\","
+       << "\"cache_root\":\"" << jsonEscapeStr(snap.cache_dir) << "\","
+       << "\"model_dir\":\"" << jsonEscapeStr(snap.model_dir) << "\","
+       << "\"staging_dir\":\"" << jsonEscapeStr(staging_dir) << "\","
+       << "\"input_bin\":\"" << jsonEscapeStr(in_bin) << "\","
+       << "\"sock_path\":\"" << jsonEscapeStr(snap.sock_path) << "\","
+       << "\"engine_bin\":\"" << jsonEscapeStr(snap.engine_bin) << "\","
+       << "\"host_pid\":" << ::getpid() << ","
+       << "\"use_dummy\":" << (snap.use_dummy ? "true" : "false") << ","
+       << "\"fx_mode\":\"" << snap.resolved_mode << "\","
+       << "\"prompt\":\"" << jsonEscapeStr(snap.effective_prompt) << "\","
+       << "\"raw_prompt\":\"" << jsonEscapeStr(snap.raw_prompt) << "\","
+       << "\"auto_enhance\":" << ((!snap.use_previewed_enh && snap.auto_enhance) ? "true" : "false") << ","
+       << "\"full_synth_in_mask\":" << (snap.mask_gen_mode == 0 ? "true" : "false") << ","
+       << "\"edit_strength\":" << snap.ai_strength << ","
+       << "\"guide_expand_px\":" << snap.guide_expand_px << ","
+       << "\"invert_guide_mask\":" << (snap.invert_guide ? "true" : "false") << ","
+       << "\"first_frame\":" << eff_first << ","
+       << "\"fps\":" << (std::isfinite(snap.fps) ? snap.fps : 24.0) << ","
+       << "\"quality\":\"" << kQualityKeys[snap.quality_idx] << "\","
+       << "\"working_scale\":\"" << kScaleKeys[snap.work_scale_idx] << "\","
+       << "\"vae_precision\":\"" << kVaePrecKeys[snap.vae_prec_idx] << "\","
+       << "\"sampler\":\"" << kSamplerKeys[snap.sampler_idx] << "\","
+       << "\"seed\":" << snap.seed << ","
+       << "\"chunk_frames\":" << kChunkValues[snap.chunk_idx] << ","
+       << "\"unload_after\":" << (snap.unload_after ? "true" : "false") << ","
+       << "\"cache_limit_gb\":" << snap.cache_cap_gb << ","
+       << "\"param_signature\":\"" << param_sig << "\""
+       << "}\n";
+
+    {
+      int fd = ::open(cfg_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+      const std::string body = js.str();
+      if (fd < 0 || !writeExactFd(fd, body.data(), body.size())) {
+        if (fd >= 0) ::close(fd);
+        ::unlink(in_bin.c_str());
+        setStatusSafe("Failed to write job config.");
+        return;
+      }
+      ::close(fd);
+    }
+
+    std::vector<std::string> launch_argv = {snap.py_exe, "-I", "-B", worker_py, cfg_path};
+    if (isTruthyEnvFlag("LTXFX_NO_UI")) launch_argv.push_back("--no-ui");
+    std::string launch_err;
+    if (!ltxag::launchDetached(launch_argv, ltxag::cleanEnvironment(), launch_err)) {
+      ::unlink(in_bin.c_str());
+      ::unlink(cfg_path.c_str());
+      setStatusSafe("Launch error: " + launch_err);
+      return;
+    }
+
+    if (!closing_.load()) {
+      try {
+        pDetectedInCs_->setValue(resolved_in_cs);
+        pActiveJobId_->setValue(snap.job_id);
+        pStatus_->setValue("Processing LTX-FX (" + std::to_string(n_frames) + "f, " + snap.resolved_mode +
+                           ", " + inputColorSpaceNames()[resolved_in_cs] + ")...");
+        bumpRefreshTick();
+      } catch (...) {}
+      startWatcher(snap.job_id, snap.cache_dir);
+    }
+  }
+
   void onProcessClicked(double cur_time) {
-    stopWatcher();  // Stop any prior watcher BEFORE staging or touching pActiveJobId_!
+    stopWatcher(/*join_all=*/false);  // Non-blocking stop BEFORE staging!
     if (!srcClip_ || !srcClip_->isConnected()) {
       pStatus_->setValue("Connect a Source video clip first.");
       return;
@@ -1953,17 +2621,91 @@ class LtxFxPlugin : public OFX::ImageEffect {
       }
     }
 
-    // Compute safe comp frame range (intersects timeline/dst bounds & trims exclusive Resolve end frame!)
+    const bool fusion_host = isFusionPage();
+
+    // Compute safe comp frame range (NEVER call fetchImage() on Fusion UI thread!)
     int clip_start = 0, clip_end = 0;
-    computeCompFrameRange(cur_time, clip_start, clip_end);
+    computeCompFrameRange(cur_time, clip_start, clip_end, /*allow_fetch_probe=*/!fusion_host);
 
     int first_f = clip_start;
     int last_f = clip_end;
-    if (getBool(pCustomRange_)) {
+    const bool custom_range = getBool(pCustomRange_);
+    if (custom_range) {
       first_f = std::max(clip_start, std::min(clip_end, getInt(pFirstFrame_)));
       last_f = std::max(first_f, std::min(clip_end, getInt(pLastFrame_)));
     }
     const int n_frames = last_f - first_f + 1;
+
+    // On DaVinci Resolve's Fusion page and Fusion Studio, NEVER call clip->fetchImage() synchronously inside
+    // changedParam() (prevents Fusion::Input::GetSourceTagList -> MsgPort::Wait UI deadlock AND delivers
+    // frame-accurate animated GuideMasks via fuscript comp:Render() on a background thread!).
+    if (fusion_host) {
+      if (capturing_.exchange(true)) {
+        pStatus_->setValue("Still reading frames from Fusion — wait until Status changes or press Cancel.");
+        return;
+      }
+      if (capturer_.joinable()) capturer_.join();  // Safe: previous run already finished before setting capturing_=false!
+      captureStop_.store(false);
+
+      std::string node_id;
+      pNodeId_->getValue(node_id);
+      if (node_id.empty()) {
+        node_id = randomHexId24();
+        pNodeId_->setValue(node_id);  // Safe on Fusion path: zero fetchImage() calls in changedParam!
+      }
+
+      FxProcessSnap snap;
+      snap.node_id = node_id;
+      snap.job_id = randomHexId24();
+      snap.model_dir = model_dir;
+      snap.cache_dir = cache_dir;
+      snap.py_exe = resolvePythonExe(model_dir, py_override);
+      const std::string contents = bundleRootDir();
+      snap.worker_dir = contents + "/Resources/worker";
+      snap.engine_bin = contents + "/MacOS/ltxfx_engine";
+      snap.sock_path = resolveSocketPath(cache_dir);
+      snap.host_name = hostIsResolve() ? "resolve" : "fusion";
+      snap.use_dummy = use_dummy;
+      snap.resolved_mode = resolveEffectiveFxMode();
+      snap.raw_prompt = prompt;
+      snap.effective_prompt = has_manual_enh ? manual_enh : prompt;
+      snap.use_previewed_enh = has_manual_enh;
+      snap.auto_enhance = getBool(pAutoEnhance_);
+      snap.mask_gen_mode = getChoice(pMaskGenMode_);
+      snap.ai_strength = std::isfinite(getDbl(pAiStrength_)) ? getDbl(pAiStrength_) : 0.70;
+      snap.quality_idx = std::max(0, std::min(2, getChoice(pQuality_)));
+      snap.work_scale_idx = std::max(0, std::min(2, getChoice(pWorkScale_)));
+      snap.chunk_idx = std::max(0, std::min(3, getChoice(pChunkSize_)));
+      snap.sampler_idx = std::max(0, std::min(3, getChoice(pSampler_)));
+      snap.vae_prec_idx = std::max(0, std::min(1, getChoice(pVaePrec_)));
+      snap.seed = getInt(pSeed_);
+      snap.unload_after = getBool(pUnload_);
+      snap.cache_cap_gb = std::isfinite(getDbl(pCacheCap_)) ? getDbl(pCacheCap_) : 100.0;
+      snap.gsrc = getChoice(pGuideSource_);
+      snap.g_ch_mode = getChoice(pGuideChannel_);
+      snap.guide_expand_px = getInt(pGuideExpand_);
+      snap.invert_guide = getBool(pInvertGuide_);
+      snap.g1_conn = (guide1Clip_ && guide1Clip_->isConnected());
+      snap.g2_conn = (guide2Clip_ && guide2Clip_->isConnected());
+      snap.input_cs_sel = getChoice(pInputCs_);
+      snap.custom_range = custom_range;
+      snap.first_f = first_f;
+      snap.last_f = last_f;
+      OfxRectD est_rod{};
+      if (safeGetSourceRod(static_cast<double>(first_f), est_rod, cur_time, /*allow_fetch_probe=*/false)) {
+        snap.est_w = std::max(1, static_cast<int>(std::llround(est_rod.x2 - est_rod.x1)));
+        snap.est_h = std::max(1, static_cast<int>(std::llround(est_rod.y2 - est_rod.y1)));
+      }
+      double fps = 24.0;
+      try { fps = srcClip_->getFrameRate(); if (!(fps > 0.0 && fps <= 240.0)) fps = 24.0; } catch (...) {}
+      snap.fps = fps;
+      snap.need_mask_ch = (snap.resolved_mode == "masked_region" || snap.resolved_mode == "background_replace");
+      snap.channels = snap.need_mask_ch ? 4 : 3;
+
+      pStatus_->setValue("Reading " + std::to_string(n_frames) + " frames from Fusion (don't scrub until processing starts)...");
+      capturer_ = std::thread([this, snap]() { runFusionCaptureAndProcess(snap); });
+      return;
+    }
 
     OfxRectD src_rod_d{};
     if (!safeGetSourceRod(static_cast<double>(first_f), src_rod_d, cur_time)) {
@@ -2235,11 +2977,18 @@ class LtxFxPlugin : public OFX::ImageEffect {
   }
 
   std::atomic<bool> inChangedParam_{false};
+  std::atomic<bool> closing_{false};
+  std::atomic<bool> capturing_{false};
+  std::atomic<bool> captureStop_{false};
+  std::thread capturer_;
+  std::mutex telemetryMu_;
+  std::atomic<bool> hasCachedTelemetry_{false};
+  std::string cachedLighting_ = "natural cinematic lighting";
+  std::string cachedWarmth_ = "neutral balanced";
   std::mutex tickMu_;
   std::mutex watchMu_;
   std::condition_variable watchCv_;
-  bool watchStop_ = false;
-  std::thread watcher_;
+  std::vector<std::unique_ptr<WatcherSlot>> watchers_;
 
   OFX::Clip* dstClip_ = nullptr;
   OFX::Clip* srcClip_ = nullptr;
@@ -2296,6 +3045,7 @@ class LtxFxPlugin : public OFX::ImageEffect {
   OFX::IntParam* pRefreshTick_ = nullptr;
   OFX::StringParam* pEnhancedSource_ = nullptr;
   OFX::IntParam* pDetectedInCs_ = nullptr;
+  OFX::StringParam* pCaptureToken_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -2675,6 +3425,15 @@ class LtxFxPluginFactory : public OFX::PluginFactoryHelper<LtxFxPluginFactory> {
       p->setDefault(0);
       p->setAnimates(false);
       p->setEvaluateOnChange(false);
+    }
+    {
+      // Driven by fx_capture_fusion.py to force fresh Fusion renders of [first..last] without cache reuse.
+      OFX::StringParamDescriptor* p = desc.defineStringParam(kPCaptureToken);
+      p->setIsSecret(true);
+      p->setDefault("");
+      p->setAnimates(false);
+      p->setIsPersistant(false);
+      p->setEvaluateOnChange(true);
     }
   }
 

@@ -18,6 +18,10 @@ struct FxJobStatus {
 bool readExactFd(int fd, void* dst, size_t nbytes);
 bool writeExactFd(int fd, const void* src, size_t nbytes);
 
+// IEEE-754 float32 <-> float16 safe conversion helpers (clamps NaN/Inf).
+uint16_t floatToHalfFx(float f);
+float halfToFloatFx(uint16_t h);
+
 // Streaming LTXF v1 FP16 staged input writer (opens with O_CREAT | O_EXCL | O_NOFOLLOW, 0600).
 class LtxfStreamWriter {
  public:

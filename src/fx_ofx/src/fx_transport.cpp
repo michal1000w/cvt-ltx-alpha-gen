@@ -58,6 +58,35 @@ inline uint16_t floatToHalfSafe(float f) {
   return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (rounded >> 13));
 }
 
+inline float halfToFloatSafe(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x03FFu;
+  uint32_t f = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      f = sign;
+    } else {
+      float v = std::ldexp(static_cast<float>(mant), -24);
+      return (sign != 0) ? -v : v;
+    }
+  } else if (exp == 31) {
+    f = sign | 0x7F800000u | (mant << 13);
+  } else {
+    f = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &f, sizeof(out));
+  return std::isfinite(out) ? out : 0.0f;
+}
+
+}  // namespace
+
+uint16_t floatToHalfFx(float f) { return floatToHalfSafe(f); }
+float halfToFloatFx(uint16_t h) { return halfToFloatSafe(h); }
+
+namespace {
+
 void appendUtf8Codepoint(std::string& out, uint32_t cp) {
   if (cp == 0) return;
   if (cp < 0x80) {

@@ -369,6 +369,40 @@ class TestFxWorker(unittest.TestCase):
                     )
                 mock_popen.assert_not_called()
 
+    def test_fx_capture_fusion_lua_and_parsing(self) -> None:
+        from unittest import mock
+        import fx_capture_fusion as fcf
+
+        lua = fcf.render_lua("resolve", "abc123def456", "fxcap-tok-1", 0, 118, custom_range=False)
+        self.assertIn('bmd.scriptapp("Resolve", "localhost")', lua)
+        self.assertIn("com.creativevideotips.ltx.fx", lua)
+        self.assertIn('node:SetInput("captureToken", "fxcap-tok-1")', lua)
+        self.assertIn("COMPN_GlobalEnd", lua)
+        self.assertIn("comp:Render(", lua)
+        self.assertIn('node:SetInput("captureToken", "")', lua)
+
+        lua_custom = fcf.render_lua("fusion", "abc123def456", "fxcap-tok-2", 10, 50, custom_range=True)
+        self.assertIn('bmd.scriptapp("Fusion", "localhost")', lua_custom)
+        self.assertNotIn("COMPN_GlobalEnd", lua_custom)
+
+        parsed = fcf.parse_output("banner line\nLTXFX RANGE 0 117\nLTXFX RENDERED\n")
+        self.assertEqual(parsed, ["RANGE 0 117", "RENDERED"])
+
+        class FakeCompleted:
+            def __init__(self, stdout: str, stderr: str = ""):
+                self.stdout = stdout
+                self.stderr = stderr
+
+        with mock.patch.object(fcf.subprocess, "run", return_value=FakeCompleted("LTXFX NOHOST\n")):
+            lines, problem = fcf.run_fuscript("/fake/fuscript", lua, "resolve", 5.0)
+            self.assertEqual(lines, ["NOHOST"])
+            self.assertIn("External scripting", problem)
+
+        with mock.patch.object(fcf.subprocess, "run", return_value=FakeCompleted("LTXFX RANGE 0 117\nLTXFX RENDERED\n")):
+            lines, problem = fcf.run_fuscript("/fake/fuscript", lua, "resolve", 5.0)
+            self.assertEqual(problem, "")
+            self.assertEqual(lines, ["RANGE 0 117", "RENDERED"])
+
 
 if __name__ == "__main__":
     unittest.main()
